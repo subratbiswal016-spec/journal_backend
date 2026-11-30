@@ -202,3 +202,80 @@ def test_trademode_api_routes():
 
         d4 = asyncio.run(app_mod.api_trademode_modify_order(_FakeReq({"id": "O99", "order_type": "LIMIT", "qty": 20, "price": 210})))
         assert d4["ok"] is True
+
+    # Multi-day history & 1D daily charts + Groww CASH fallback (for spot indices & searched stocks)
+    multi_pts = [
+        {"ts": 1700000000, "t": "2026-11-24", "o": 1400.0, "h": 1420.0, "l": 1390.0, "c": 1410.0},
+        {"ts": 1700086400, "t": "2026-11-25", "o": 1410.0, "h": 1435.0, "l": 1405.0, "c": 1430.0},
+        {"ts": 1700172800, "t": "2026-11-26", "o": 1430.0, "h": 1440.0, "l": 1415.0, "c": 1425.0},
+    ]
+    with patch.object(app_mod, "_source", fake_src), \
+         patch.object(app_mod, "_yahoo_intraday", return_value={
+             "symbol": "RELIANCE", "date": "2026-11-26", "from_date": "2026-11-24",
+             "points": multi_pts, "pivots": {"p": 1423.33},
+         }) as y_mock:
+        d_stock = app_mod.api_trademode_inspect(symbol="RELIANCE", date="2026-11-28", timeframe="D", history=1)
+        assert d_stock["timeframe"] == "D"
+        assert d_stock["underlying_symbol"] == "RELIANCE"
+        assert len(d_stock["candles"]) == 3
+        assert y_mock.call_args.kwargs["interval"] == "1d"
+        assert y_mock.call_args.kwargs["multi_day"] is True
+        assert "1D" in d_stock["note"]
+
+    # Direct Groww CASH fallback when Yahoo returns non-200
+    class _FakeResp:
+        def __init__(self, status_code, data):
+            self.status_code = status_code
+            self._data = data
+
+        def json(self):
+            return self._data
+
+    def _fake_requests_get(url, params=None, headers=None, timeout=7):
+        if "finance.yahoo.com" in url:
+            return _FakeResp(429, {})
+        return _FakeResp(200, {
+            "candles": [
+                [1795664700, 23800.0, 23840.0, 23780.0, 23820.0, 0],
+                [1795665000, 23820.0, 23860.0, 23810.0, 23850.0, 0],
+                [1795751100, 23850.0, 23910.0, 23840.0, 23890.0, 0],
+                [1795751400, 23890.0, 23920.0, 23880.0, 23905.0, 0],
+            ]
+        })
+
+    import requests as _req_mod
+    with patch.object(_req_mod, "get", side_effect=_fake_requests_get):
+        fb = app_mod._yahoo_intraday("NIFTY", "2026-11-28", interval="5m", allow_latest=True, multi_day=True)
+        assert fb is not None
+        assert fb["symbol"] == "NIFTY"
+        assert len(fb["points"]) == 4
+        assert fb["from_date"] < fb["date"]
+        assert fb["pivots"] is not None
+
+    with patch.object(app_mod, "_source", fake_src), \
+         patch.object(app_mod, "_dhan_option_ohlc", return_value=[]), \
+         patch.object(app_mod, "_fetch_public_option_data", return_value=None), \
+         patch.object(app_mod, "_yahoo_intraday", return_value={
+             "symbol": "NIFTY", "date": "2026-11-27", "from_date": "2026-11-20",
+             "points": multi_pts, "pivots": {"p": 1423.33},
+         }) as y_tc:
+        tc = app_mod.journal_trade_chart(
+            symbol="NIFTY 03 DEC 24000 CE", date="2026-11-28",
+            entry_price=100.0, exit_price=120.0, timeframe="60",
+        )
+        assert tc["timeframe"] == "60"
+        assert len(tc["underlying"]["points"]) == 3
+        assert y_tc.call_args.kwargs["interval"] == "60m"
+        assert y_tc.call_args.kwargs["multi_day"] is True
+
+    # Server cache reuses recent timeframe inspect responses until force=1
+    with patch.object(app_mod, "_source", fake_src), \
+         patch.object(app_mod, "_yahoo_intraday", return_value={
+             "symbol": "TCS", "date": "2026-11-26", "from_date": "2026-11-24",
+             "points": multi_pts, "pivots": {"p": 1423.33},
+         }) as y_cache:
+        app_mod.api_trademode_inspect(symbol="TCS", date="2026-11-28", timeframe="15", history=1)
+        app_mod.api_trademode_inspect(symbol="TCS", date="2026-11-28", timeframe="15", history=1)
+        assert y_cache.call_count == 1
+        app_mod.api_trademode_inspect(symbol="TCS", date="2026-11-28", timeframe="15", history=1, force=1)
+        assert y_cache.call_count == 2

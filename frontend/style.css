@@ -614,10 +614,35 @@ main {
 }
 
 .tile {
+  position: relative;
   background: var(--panel);
   border: 1px solid var(--line);
   border-radius: 10px;
   padding: 12px 14px;
+}
+
+.tile-chart-btn {
+  position: absolute;
+  top: 9px;
+  right: 9px;
+  width: 26px;
+  height: 26px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 7px;
+  border: 1px solid var(--line);
+  background: var(--panel-2);
+  color: var(--muted);
+  cursor: pointer;
+  padding: 0;
+  transition: border-color .15s, color .15s, background .15s, transform .15s;
+}
+
+.tile-chart-btn:hover {
+  border-color: var(--accent);
+  color: var(--accent);
+  transform: translateY(-1px);
 }
 
 .tile .label {
@@ -1005,6 +1030,9 @@ main {
   position: relative;
   display: flex;
   align-items: center;
+  flex: 1 1 auto;
+  min-width: 220px;
+  max-width: 520px;
 }
 
 .topbar-right {
@@ -1918,8 +1946,8 @@ main {
 }
 
 .hsearch input#stockSearch {
-  width: 250px;
-  max-width: 46vw;
+  width: 100%;
+  min-width: 0;
   padding: 9px 14px 9px 34px;
   font-size: 13px;
   border-radius: 10px;
@@ -1943,14 +1971,16 @@ main {
   position: absolute;
   z-index: 60;
   top: calc(100% + 6px);
-  right: 0;
   left: 0;
+  right: auto;
+  min-width: 100%;
+  width: max(100%, min(580px, 92vw));
   background: var(--panel);
   border: 1px solid var(--line);
   border-radius: 10px;
   padding: 5px;
   box-shadow: 0 12px 30px rgba(0, 0, 0, .4);
-  max-height: 320px;
+  max-height: 380px;
   overflow-y: auto;
 }
 
@@ -1971,6 +2001,7 @@ main {
   display: flex;
   align-items: baseline;
   gap: 7px;
+  flex: 1 1 auto;
   min-width: 0;
   overflow: hidden;
 }
@@ -1989,6 +2020,13 @@ main {
   text-overflow: ellipsis;
 }
 
+.hs-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: 0 0 auto;
+}
+
 .hs-exch {
   flex: 0 0 auto;
   font-size: 9.5px;
@@ -1998,6 +2036,26 @@ main {
   background: rgba(127, 127, 127, .14);
   color: var(--muted);
   letter-spacing: .2px;
+}
+
+.hs-chart-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 2px 7px;
+  border-radius: 6px;
+  border: 1px solid var(--line);
+  background: rgba(127, 127, 127, .12);
+  color: var(--text);
+  font-size: 10.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.hs-chart-btn:hover {
+  border-color: var(--accent);
+  color: var(--accent);
+  background: rgba(110, 168, 254, .14);
 }
 
 .hs-item:hover,
@@ -2486,6 +2544,20 @@ main {
 /* wider two-column analysis popup */
 #analyzeModal .modal-card {
   max-width: 900px;
+}
+
+.ana-candle-wrap {
+  margin: 0 0 14px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 8px 10px;
+  background: var(--panel-2);
+}
+
+.ana-tv-wrap {
+  position: relative;
+  height: 270px;
+  margin-top: 6px;
 }
 
 .ana-cols {

@@ -929,16 +929,160 @@ def _extract_underlying_symbol(sym: str) -> str:
     return s or "OTHER"
 
 
-def _yahoo_intraday(underlying: str, day: str, interval: str = "5m") -> dict | None:
-    """Best-effort intraday OHLC candles and prior-day classic pivots for `underlying` on `day`."""
+_IDX_EXCH = {
+    "NIFTY": "NSE",
+    "BANKNIFTY": "NSE",
+    "FINNIFTY": "NSE",
+    "MIDCPNIFTY": "NSE",
+    "NIFTYNXT50": "NSE",
+    "SENSEX": "BSE",
+    "BANKEX": "BSE",
+}
+
+
+def _aggregate_daily_candles(by_day: dict[str, list[dict]]) -> list[dict]:
+    """Collapse intraday bars grouped by YYYY-MM-DD into sorted 1D OHLC bars."""
+    daily: list[dict] = []
+    for d_str in sorted(by_day):
+        arr = by_day[d_str]
+        if not arr:
+            continue
+        daily.append({
+            "ts": arr[0]["ts"],
+            "t": d_str,
+            "o": arr[0]["o"],
+            "h": max(c["h"] for c in arr),
+            "l": min(c["l"] for c in arr),
+            "c": arr[-1]["c"],
+        })
+    return daily
+
+
+def _classic_pivots_from_bars(prev_pts: list[dict], based_on: str) -> dict | None:
+    if not prev_pts:
+        return None
+    ph = max(c["h"] for c in prev_pts)
+    pl = min(c["l"] for c in prev_pts)
+    pc = prev_pts[-1]["c"]
+    pp = (ph + pl + pc) / 3.0
+    return {
+        "based_on": based_on,
+        "p": round(pp, 2),
+        "r1": round(2 * pp - pl, 2),
+        "r2": round(pp + (ph - pl), 2),
+        "r3": round(ph + 2 * (pp - pl), 2),
+        "s1": round(2 * pp - ph, 2),
+        "s2": round(pp - (ph - pl), 2),
+    }
+
+
+def _groww_cash_intraday(
+    underlying: str,
+    day: str,
+    interval: str = "5m",
+    allow_latest: bool = False,
+    multi_day: bool = False,
+    exchange: str = "",
+) -> dict | None:
+    """Fallback OHLC chart fetcher via Groww public delayed CASH charting service."""
     import requests as _req
-    ysym = _IDX_YAHOO.get(underlying, f"{underlying}.NS")
-    iv = interval if interval in ("1m", "2m", "5m", "15m", "60m") else "5m"
+    sym_clean = underlying.strip().upper()
+    is_daily = interval == "1d"
+    iv_mins = 1440 if is_daily else (int(interval[:-1]) if interval.endswith("m") and interval[:-1].isdigit() else 5)
+    lookback = 365 if is_daily else (30 if iv_mins in (15, 60) else 7)
     try:
         dt = datetime.strptime(day, "%Y-%m-%d").replace(tzinfo=_IST)
-        if (datetime.now(_IST) - dt).days > 58:
+    except ValueError:
+        dt = datetime.now(_IST)
+    p1 = int((dt - timedelta(days=lookback)).timestamp() * 1000)
+    p2 = int((dt + timedelta(days=1)).timestamp() * 1000)
+    pref_exch = _IDX_EXCH.get(sym_clean) or (exchange.upper() if exchange else "NSE")
+    exchanges = [pref_exch] if sym_clean in _IDX_EXCH else [pref_exch, ("BSE" if pref_exch == "NSE" else "NSE")]
+
+    for exch in exchanges:
+        try:
+            r = _req.get(
+                f"https://groww.in/v1/api/charting_service/v2/chart/delayed/exchange/{exch}/segment/CASH/{sym_clean}",
+                params={"startTimeInMillis": p1, "endTimeInMillis": p2, "intervalInMinutes": iv_mins},
+                headers={"User-Agent": "Mozilla/5.0"},
+                timeout=7,
+            )
+            if r.status_code != 200:
+                continue
+            raw = (r.json() or {}).get("candles") or []
+            by_day: dict[str, list[dict]] = {}
+            for row in raw:
+                if not isinstance(row, (list, tuple)) or len(row) < 5 or None in row[1:5]:
+                    continue
+                ts_val = int(row[0])
+                if ts_val > 10_000_000_000:
+                    ts_val //= 1000
+                d_ist = datetime.fromtimestamp(ts_val, _IST)
+                d_str = d_ist.strftime("%Y-%m-%d")
+                by_day.setdefault(d_str, []).append({
+                    "ts": ts_val,
+                    "t": d_str if is_daily else d_ist.strftime("%H:%M"),
+                    "o": round(float(row[1]), 2),
+                    "h": round(float(row[2]), 2),
+                    "l": round(float(row[3]), 2),
+                    "c": round(float(row[4]), 2),
+                })
+            if not by_day:
+                continue
+            avail_days = sorted(d for d, arr in by_day.items() if d <= day and arr)
+            if not avail_days:
+                continue
+            used_day = avail_days[-1]
+            if is_daily:
+                pts = _aggregate_daily_candles({d: by_day[d] for d in avail_days})
+                pivots = _classic_pivots_from_bars([pts[-2]], pts[-2]["t"]) if len(pts) >= 2 else None
+            elif multi_day:
+                pts = [c for d in avail_days for c in by_day[d]]
+                prev_days = [d for d in avail_days if d < used_day and len(by_day[d]) >= 2]
+                pivots = _classic_pivots_from_bars(by_day[prev_days[-1]], prev_days[-1]) if prev_days else None
+            else:
+                pts = by_day.get(day) or []
+                if len(pts) < 2 and allow_latest:
+                    intraday_days = [d for d in avail_days if len(by_day[d]) >= 2]
+                    if intraday_days:
+                        used_day = intraday_days[-1]
+                        pts = by_day[used_day]
+                prev_days = [d for d in avail_days if d < used_day and len(by_day[d]) >= 2]
+                pivots = _classic_pivots_from_bars(by_day[prev_days[-1]], prev_days[-1]) if prev_days else None
+            if len(pts) < 2:
+                continue
+            return {
+                "symbol": underlying,
+                "date": used_day,
+                "from_date": avail_days[0] if (multi_day or is_daily) else used_day,
+                "points": pts,
+                "pivots": pivots,
+            }
+        except Exception:  # noqa: BLE001
+            continue
+    return None
+
+
+def _yahoo_intraday(
+    underlying: str,
+    day: str,
+    interval: str = "5m",
+    allow_latest: bool = False,
+    multi_day: bool = False,
+    exchange: str = "",
+) -> dict | None:
+    """Best-effort OHLC candles (single-day, multi-day, or daily) and classic pivots for `underlying`."""
+    import requests as _req
+    ex_sfx = ".BO" if (exchange or "").upper() == "BSE" else ".NS"
+    ysym = _IDX_YAHOO.get(underlying, f"{underlying}{ex_sfx}")
+    iv = interval if interval in ("1m", "2m", "5m", "15m", "60m", "1d") else "5m"
+    is_daily = iv == "1d"
+    lookback = 365 if is_daily else (4 if iv == "1m" else (30 if iv in ("15m", "60m") else 8))
+    try:
+        dt = datetime.strptime(day, "%Y-%m-%d").replace(tzinfo=_IST)
+        if not is_daily and (datetime.now(_IST) - dt).days > 58:
             return None
-        p1 = int((dt - timedelta(days=5)).timestamp())
+        p1 = int((dt - timedelta(days=lookback)).timestamp())
         p2 = int((dt + timedelta(days=1)).timestamp())
         r = _req.get(
             f"https://query1.finance.yahoo.com/v8/finance/chart/{ysym}",
@@ -947,10 +1091,10 @@ def _yahoo_intraday(underlying: str, day: str, interval: str = "5m") -> dict | N
             timeout=7,
         )
         if r.status_code != 200:
-            return None
+            return _groww_cash_intraday(underlying, day, interval=iv, allow_latest=allow_latest, multi_day=multi_day, exchange=exchange)
         res = (((r.json() or {}).get("chart") or {}).get("result") or [None])[0]
         if not res:
-            return None
+            return _groww_cash_intraday(underlying, day, interval=iv, allow_latest=allow_latest, multi_day=multi_day, exchange=exchange)
         ts = res.get("timestamp") or []
         q = ((res.get("indicators") or {}).get("quote") or [{}])[0]
         opens = q.get("open") or []
@@ -966,35 +1110,43 @@ def _yahoo_intraday(underlying: str, day: str, interval: str = "5m") -> dict | N
             d_str = d_ist.strftime("%Y-%m-%d")
             by_day.setdefault(d_str, []).append({
                 "ts": ts_int,
-                "t": d_ist.strftime("%H:%M"),
+                "t": d_str if is_daily else d_ist.strftime("%H:%M"),
                 "o": round(float(o0), 2),
                 "h": round(float(h0), 2),
                 "l": round(float(l0), 2),
                 "c": round(float(c0), 2),
             })
-        pts = by_day.get(day) or []
+        avail_days = sorted(d for d, arr in by_day.items() if d <= day and arr)
+        if not avail_days:
+            return _groww_cash_intraday(underlying, day, interval=iv, allow_latest=allow_latest, multi_day=multi_day, exchange=exchange)
+        used_day = avail_days[-1]
+        if is_daily:
+            pts = _aggregate_daily_candles({d: by_day[d] for d in avail_days})
+            pivots = _classic_pivots_from_bars([pts[-2]], pts[-2]["t"]) if len(pts) >= 2 else None
+        elif multi_day:
+            pts = [c for d in avail_days for c in by_day[d]]
+            prev_days = [d for d in avail_days if d < used_day and len(by_day[d]) >= 2]
+            pivots = _classic_pivots_from_bars(by_day[prev_days[-1]], prev_days[-1]) if prev_days else None
+        else:
+            pts = by_day.get(day) or []
+            if len(pts) < 2 and allow_latest:
+                intraday_days = [d for d in avail_days if len(by_day[d]) >= 2]
+                if intraday_days:
+                    used_day = intraday_days[-1]
+                    pts = by_day[used_day]
+            prev_days = [d for d in avail_days if d < used_day and len(by_day[d]) >= 2]
+            pivots = _classic_pivots_from_bars(by_day[prev_days[-1]], prev_days[-1]) if prev_days else None
         if len(pts) < 2:
-            return None
-        pivots = None
-        prev_days = sorted(d for d in by_day if d < day and len(by_day[d]) >= 2)
-        if prev_days:
-            prev_pts = by_day[prev_days[-1]]
-            ph = max(c["h"] for c in prev_pts)
-            pl = min(c["l"] for c in prev_pts)
-            pc = prev_pts[-1]["c"]
-            pp = (ph + pl + pc) / 3.0
-            pivots = {
-                "based_on": prev_days[-1],
-                "p": round(pp, 2),
-                "r1": round(2 * pp - pl, 2),
-                "r2": round(pp + (ph - pl), 2),
-                "r3": round(ph + 2 * (pp - pl), 2),
-                "s1": round(2 * pp - ph, 2),
-                "s2": round(pp - (ph - pl), 2),
-            }
-        return {"symbol": underlying, "points": pts, "pivots": pivots}
+            return _groww_cash_intraday(underlying, day, interval=iv, allow_latest=allow_latest, multi_day=multi_day, exchange=exchange)
+        return {
+            "symbol": underlying,
+            "date": used_day,
+            "from_date": avail_days[0] if (multi_day or is_daily) else used_day,
+            "points": pts,
+            "pivots": pivots,
+        }
     except Exception:  # noqa: BLE001
-        return None
+        return _groww_cash_intraday(underlying, day, interval=iv, allow_latest=allow_latest, multi_day=multi_day, exchange=exchange)
 
 
 _DHAN_SEC_ID = {"NIFTY": ("13", "NSE_FNO"), "BANKNIFTY": ("25", "NSE_FNO"), "SENSEX": ("51", "BSE_FNO")}
@@ -1132,7 +1284,13 @@ def _groww_resolve_contract(spec: dict) -> tuple[str, str, str] | None:
         return None
 
 
-def _fetch_public_option_data(sym: str, day: str, interval: str = "5", expiry_hint: str = "") -> dict | None:
+def _fetch_public_option_data(
+    sym: str,
+    day: str,
+    interval: str = "5",
+    expiry_hint: str = "",
+    multi_day: bool = False,
+) -> dict | None:
     """Fetch live/intraday option OHLC candles + LTP for an active (non-expired) contract."""
     import requests as _req
     spec = _parse_option_spec(sym, expiry_hint=expiry_hint, ref_day=day)
@@ -1148,12 +1306,14 @@ def _fetch_public_option_data(sym: str, day: str, interval: str = "5", expiry_hi
     if res_exp and res_exp < today_s:
         return {"expired": True, "expiry": res_exp, "candles": [], "quote": None}
 
-    iv = int(interval) if str(interval) in ("1", "5", "15", "60") else 5
+    is_daily = str(interval).upper() == "D"
+    iv = 60 if is_daily else (int(interval) if str(interval) in ("1", "5", "15", "60") else 5)
+    lookback = 30 if is_daily else (7 if (multi_day or iv >= 15) else 3)
     try:
         dt = datetime.strptime(day, "%Y-%m-%d").replace(tzinfo=_IST)
     except ValueError:
         dt = datetime.now(_IST)
-    p1 = int((dt - timedelta(days=3)).timestamp() * 1000)
+    p1 = int((dt - timedelta(days=lookback)).timestamp() * 1000)
     p2 = int((dt + timedelta(days=1)).timestamp() * 1000)
     headers = {"User-Agent": "Mozilla/5.0"}
 
@@ -1180,13 +1340,19 @@ def _fetch_public_option_data(sym: str, day: str, interval: str = "5", expiry_hi
                 d_str = d_ist.strftime("%Y-%m-%d")
                 by_day.setdefault(d_str, []).append({
                     "ts": ts_val,
-                    "t": d_ist.strftime("%H:%M"),
+                    "t": d_str if is_daily else d_ist.strftime("%H:%M"),
                     "o": round(float(row[1]), 2),
                     "h": round(float(row[2]), 2),
                     "l": round(float(row[3]), 2),
                     "c": round(float(row[4]), 2),
                 })
-            candles = by_day.get(day) or (by_day[max(by_day)] if by_day else [])
+            avail = {d: arr for d, arr in by_day.items() if d <= day and arr}
+            if is_daily:
+                candles = _aggregate_daily_candles(avail)
+            elif multi_day:
+                candles = [c for d in sorted(avail) for c in avail[d]]
+            else:
+                candles = avail.get(day) or (avail[max(avail)] if avail else [])
     except Exception:  # noqa: BLE001
         candles = []
 
@@ -1231,8 +1397,8 @@ def _dhan_has_data_plan() -> bool:
     return ok
 
 
-def _dhan_option_ohlc(sym: str, day: str) -> list[dict]:
-    """Best-effort Dhan rollingoption 5m OHLC (only when Dhan Data API plan is active)."""
+def _dhan_option_ohlc(sym: str, day: str, interval: str = "5", multi_day: bool = False) -> list[dict]:
+    """Best-effort Dhan rollingoption OHLC (only when Dhan Data API plan is active)."""
     import re as _re, requests as _req
     und = janalytics._underlying(sym)
     if und not in _DHAN_SEC_ID or not _dhan_has_data_plan():
@@ -1243,17 +1409,21 @@ def _dhan_option_ohlc(sym: str, day: str) -> list[dict]:
     opt_type = "CALL" if m.group(2) in ("CALL", "CE") else "PUT"
     sec_id, ex_seg = _DHAN_SEC_ID[und]
     tok, _ = jdhan.get_creds()
+    is_daily = str(interval).upper() == "D"
+    iv_str = "60" if is_daily else (str(interval) if str(interval) in ("1", "5", "15", "60") else "5")
+    lookback = 30 if is_daily else (7 if multi_day else 0)
     try:
+        from_day = (datetime.strptime(day, "%Y-%m-%d") - timedelta(days=lookback)).strftime("%Y-%m-%d")
         next_day = (datetime.strptime(day, "%Y-%m-%d") + timedelta(days=1)).strftime("%Y-%m-%d")
         r = _req.post(
             "https://api.dhan.co/v2/charts/rollingoption",
             headers={"access-token": tok, "Content-Type": "application/json"},
             json={
-                "exchangeSegment": ex_seg, "interval": "5", "securityId": int(sec_id),
+                "exchangeSegment": ex_seg, "interval": iv_str, "securityId": int(sec_id),
                 "instrument": "OPTIDX", "expiryFlag": "WEEK", "expiryCode": 1,
                 "strike": "ATM", "drvOptionType": opt_type,
                 "requiredData": ["open", "high", "low", "close", "timestamp"],
-                "fromDate": day, "toDate": next_day,
+                "fromDate": from_day, "toDate": next_day,
             },
             timeout=6,
         )
@@ -1262,19 +1432,26 @@ def _dhan_option_ohlc(sym: str, day: str) -> list[dict]:
         side_data = ((r.json() or {}).get("data") or {}).get("ce" if opt_type == "CALL" else "pe") or {}
         ts = side_data.get("timestamp") or []
         os_, hs, ls, cs = (side_data.get(k) or [] for k in ("open", "high", "low", "close"))
-        out = []
+        by_day: dict[str, list[dict]] = {}
         for t0, o0, h0, l0, c0 in zip(ts, os_, hs, ls, cs):
             if None in (o0, h0, l0, c0):
                 continue
             ts_int = int(t0)
             d_ist = datetime.fromtimestamp(ts_int, _IST)
-            if d_ist.strftime("%Y-%m-%d") == day:
-                out.append({
-                    "ts": ts_int, "t": d_ist.strftime("%H:%M"),
+            d_str = d_ist.strftime("%Y-%m-%d")
+            if d_str <= day:
+                by_day.setdefault(d_str, []).append({
+                    "ts": ts_int, "t": d_str if is_daily else d_ist.strftime("%H:%M"),
                     "o": round(float(o0), 2), "h": round(float(h0), 2),
                     "l": round(float(l0), 2), "c": round(float(c0), 2),
                 })
-        return out
+        if not by_day:
+            return []
+        if is_daily:
+            return _aggregate_daily_candles(by_day)
+        if multi_day:
+            return [pt for d in sorted(by_day) for pt in by_day[d]]
+        return by_day.get(day) or []
     except Exception:  # noqa: BLE001
         return []
 
@@ -1287,48 +1464,67 @@ def journal_trade_chart(
     exit_price: Optional[float] = Query(None),
     entry_time: str = Query(""),
     exit_time: str = Query(""),
+    timeframe: str = Query("5"),
+    history: int = Query(0),
 ):
-    """Best-effort intraday OHLC candles + underlying context & pivots for a trade popup."""
+    """Best-effort OHLC candles (1m/5m/15m/1h/1d) + underlying context & pivots for a trade popup."""
     sym = (symbol or "").strip().upper()
+    day = date.strip() if isinstance(date, str) else ""
+    tf_raw = (timeframe if isinstance(timeframe, str) else "5").strip().upper()
+    tf = tf_raw if tf_raw in ("1", "5", "15", "60", "D") else "5"
+    hist_flag = history if isinstance(history, int) else 0
+    multi = bool(hist_flag) or tf in ("60", "D")
     candles: list[dict] = []
     note: Optional[str] = None
 
-    if _source.name == "fyers" and sym and date and date != "unknown":
+    if _source.name == "fyers" and sym and day and day != "unknown":
         try:
-            is_fno = (" " in sym) or sym.endswith(("CE", "PE", "FUT")) or sym.endswith(("CALL", "PUT"))
+            is_fno = (" " in sym) or sym.endswith(("CE", "PE", "FUT", "CALL", "PUT"))
             if is_fno and " " not in sym and hasattr(_source, "fetch_fno_history"):
-                raw = _source.fetch_fno_history(sym, date, resolution="5")
+                raw = _source.fetch_fno_history(sym, day, resolution=("60" if tf == "D" else tf))
             elif " " not in sym:
-                dt = datetime.strptime(date, "%Y-%m-%d").date()
-                days_back = max(2, (datetime.now(_IST).date() - dt).days + 1)
-                raw = _source.fetch_history(sym, resolution="5", days=days_back) if days_back <= 90 else []
+                dt = datetime.strptime(day, "%Y-%m-%d").date()
+                base_days = (datetime.now(_IST).date() - dt).days + 1
+                days_back = max(base_days, 365 if tf == "D" else (30 if multi else 2))
+                raw = _source.fetch_history(sym, resolution=tf, days=days_back) if (tf == "D" or days_back <= 90) else []
             else:
                 raw = []
-            for c in raw:
+            by_day: dict[str, list[dict]] = {}
+            for c in raw or []:
                 if len(c) >= 5:
                     ts_int = int(c[0])
                     d_ist = datetime.fromtimestamp(ts_int, _IST)
-                    if d_ist.strftime("%Y-%m-%d") == date:
-                        candles.append({
-                            "ts": ts_int, "t": d_ist.strftime("%H:%M"),
+                    d_str = d_ist.strftime("%Y-%m-%d")
+                    if d_str <= day:
+                        by_day.setdefault(d_str, []).append({
+                            "ts": ts_int, "t": d_str if tf == "D" else d_ist.strftime("%H:%M"),
                             "o": round(float(c[1]), 2), "h": round(float(c[2]), 2),
                             "l": round(float(c[3]), 2), "c": round(float(c[4]), 2),
                         })
+            if by_day:
+                if tf == "D" and is_fno:
+                    candles = _aggregate_daily_candles(by_day)
+                elif multi or tf == "D":
+                    candles = [pt for d in sorted(by_day) for pt in by_day[d]]
+                else:
+                    candles = by_day.get(day) or []
         except Exception:  # noqa: BLE001
             candles = []
-    elif _source.name == "dhan" and sym and date and date != "unknown":
-        candles = _dhan_option_ohlc(sym, date)
+    elif _source.name == "dhan" and sym and day and day != "unknown":
+        candles = _dhan_option_ohlc(sym, day, interval=tf, multi_day=multi)
         if not candles:
-            pub = _fetch_public_option_data(sym, date, interval="5")
+            pub = _fetch_public_option_data(sym, day, interval=tf, multi_day=multi)
             if pub and not pub.get("expired"):
                 candles = pub.get("candles") or []
     elif _source.name == "mock" and entry_price is not None and exit_price is not None:
         import random
-        rng = random.Random(sum(ord(c) for c in sym + date))
+        rng = random.Random(sum(ord(c) for c in sym + day + tf))
         ep, xp = float(entry_price), float(exit_price)
-        base_dt = datetime.strptime(date if date and date != "unknown" else datetime.now(_IST).strftime("%Y-%m-%d"), "%Y-%m-%d").replace(tzinfo=_IST)
-        steps = 36
+        base_dt = datetime.strptime(day if day and day != "unknown" else datetime.now(_IST).strftime("%Y-%m-%d"), "%Y-%m-%d").replace(tzinfo=_IST)
+        step_mins = 1440 if tf == "D" else int(tf)
+        steps = 20 if tf == "D" else max(12, min(72, 180 // step_mins))
         prev_c = ep
+        start_dt = (base_dt - timedelta(days=steps - 1)) if tf == "D" else base_dt
         for i in range(steps):
             frac = (i + 1) / steps
             target = ep + (xp - ep) * frac
@@ -1338,27 +1534,30 @@ def journal_trade_chart(
             wick = max(0.2, abs(c_val - o_val) * rng.uniform(0.3, 1.1) + max(o_val, c_val) * 0.008)
             h_val = round(max(o_val, c_val) + wick * rng.uniform(0.3, 1.0), 2)
             l_val = round(max(0.05, min(o_val, c_val) - wick * rng.uniform(0.3, 1.0)), 2)
-            bar_dt = base_dt + timedelta(hours=9, minutes=15 + i * 5)
+            bar_dt = (start_dt + timedelta(days=i, hours=9, minutes=15)) if tf == "D" else (base_dt + timedelta(hours=9, minutes=15 + i * step_mins))
             candles.append({
-                "ts": int(bar_dt.timestamp()), "t": bar_dt.strftime("%H:%M"),
+                "ts": int(bar_dt.timestamp()),
+                "t": bar_dt.strftime("%Y-%m-%d") if tf == "D" else bar_dt.strftime("%H:%M"),
                 "o": o_val, "h": h_val, "l": l_val, "c": c_val,
             })
             prev_c = c_val
 
     underlying = None
-    if date and date != "unknown":
+    if day and day != "unknown":
         und = janalytics._underlying(sym)
         if und and und != "OTHER" and (" " in sym or sym.endswith(("CE", "PE", "FUT")) or not candles):
-            underlying = _yahoo_intraday(und, date)
+            u_iv = "1d" if tf == "D" else f"{tf}m"
+            underlying = _yahoo_intraday(und, day, interval=u_iv, allow_latest=True, multi_day=multi)
+    tf_lbl = "1d" if tf == "D" else ("1h" if tf == "60" else f"{tf}m")
     if not candles:
         note = (
-            "Expired option OHLC isn't available without a paid Data API — "
-            "showing underlying 5m OHLC candles with Entry/Exit timing & Pivot levels."
+            f"Expired option OHLC isn't available without a paid Data API — "
+            f"showing underlying {tf_lbl} OHLC candles with Entry/Exit timing & Pivot levels."
             if underlying else
             "Option OHLC candles aren't archived after expiry — showing Entry → Exit trajectory."
         )
 
-    return {"symbol": sym, "date": date, "candles": candles, "underlying": underlying, "note": note}
+    return {"symbol": sym, "date": day, "timeframe": tf, "candles": candles, "underlying": underlying, "note": note}
 
 
 @app.get("/api/journal/export.csv")
@@ -1755,6 +1954,52 @@ async def api_trademode_place_order(request: Request):
         raise HTTPException(status_code=502, detail=f"Place order failed: {e}")
 
 
+_INSPECT_CHART_CACHE: dict[tuple, tuple[float, dict]] = {}
+
+
+def _prewarm_inspect_tfs(
+    sym: str, und: str, day: str, exch_hint: str, is_fno: bool,
+    contract_exp: str, sec_id: str, exchange_segment: str, multi: bool, active_tf: str,
+    src_obj, yahoo_fn, pub_fn,
+) -> None:
+    """Warm sibling timeframes (1m/15m/1h/1d) in background so TF switching is instant."""
+    import os as _os
+    import threading as _th
+    import time as _t
+    if _os.environ.get("PYTEST_CURRENT_TEST") or is_fno or not und or und == "OTHER":
+        return
+
+    def _run():
+        for otf in ("15", "60", "D", "1"):
+            if otf == active_tf:
+                continue
+            omulti = multi or otf in ("60", "D")
+            ck = (id(src_obj), id(yahoo_fn), id(pub_fn), sym, day, otf, sec_id, exchange_segment, contract_exp, omulti)
+            hit = _INSPECT_CHART_CACHE.get(ck)
+            if hit and (_t.time() - hit[0]) < 25.0:
+                continue
+            try:
+                y_iv = "1d" if otf == "D" else f"{otf}m"
+                u = yahoo_fn(und, day, interval=y_iv, allow_latest=True, multi_day=omulti, exchange=exch_hint)
+                if not u:
+                    continue
+                pts = u.get("points") or []
+                otf_lbl = "1d" if otf == "D" else ("1h" if otf == "60" else f"{otf}m")
+                from_d = u.get("from_date") or u.get("date") or day
+                to_d = u.get("date") or day
+                span_txt = f"{from_d} → {to_d}" if from_d and to_d and from_d != to_d else (to_d or day)
+                _INSPECT_CHART_CACHE[ck] = (_t.time(), {
+                    "symbol": sym, "underlying_symbol": und, "date": day, "timeframe": otf,
+                    "expiry": contract_exp, "is_expired": False, "quote": None,
+                    "candles": pts, "underlying": u,
+                    "note": f"Showing {und} {otf_lbl} Chart ({span_txt})",
+                })
+            except Exception:  # noqa: BLE001
+                pass
+
+    _th.Thread(target=_run, daemon=True).start()
+
+
 @app.get("/api/trademode/inspect")
 def api_trademode_inspect(
     symbol: str = Query(...),
@@ -1763,18 +2008,41 @@ def api_trademode_inspect(
     sec_id: str = Query(""),
     exchange_segment: str = Query(""),
     expiry: str = Query(""),
+    history: int = Query(0),
+    force: int = Query(0),
 ):
-    """Fetch live intraday chart candles, underlying chart/pivots, and live quote
-    for inspecting any Trade Mode position, order, or trade."""
+    """Fetch live/historical chart candles, underlying chart/pivots, and live quote
+    for inspecting any Trade Mode position, order, trade, index spot, or stock."""
+    import time as _t
     sym = (symbol or "").strip()
     day = (date or "").strip() or datetime.now(_IST).strftime("%Y-%m-%d")
-    tf = timeframe if timeframe in ("1", "5", "15", "60") else "5"
+    sec_id = sec_id.strip() if isinstance(sec_id, str) else ""
+    exchange_segment = exchange_segment.strip() if isinstance(exchange_segment, str) else ""
+    expiry = expiry.strip() if isinstance(expiry, str) else ""
+    hist_flag = history if isinstance(history, int) else 0
+    force_flag = force if isinstance(force, int) else 0
+    tf_raw = (timeframe if isinstance(timeframe, str) else "5").strip().upper()
+    tf = tf_raw if tf_raw in ("1", "5", "15", "60", "D") else "5"
+    multi = bool(hist_flag) or tf in ("60", "D")
     und = _extract_underlying_symbol(sym)
-    is_fno = (" " in sym) or sym.upper().endswith(("CE", "PE", "FUT", "CALL", "PUT")) or ("-" in sym and any(c.isdigit() for c in sym))
+    import re as _re
+    sym_u = sym.upper()
+    is_fno = (
+        (" " in sym)
+        or bool(_re.search(r"(?:\d|\d{2}[A-Z]{3})(?:CE|PE|FUT|CALL|PUT)$", sym_u))
+        or ("-" in sym and any(c.isdigit() for c in sym))
+    )
+    exch_hint = "BSE" if (sym_u.startswith("BSE:") or "BSE" in exchange_segment.upper()) else "NSE"
+
+    cache_key = (id(_source), id(_yahoo_intraday), id(_fetch_public_option_data), sym, day, tf, sec_id, exchange_segment, expiry, multi)
+    if not force_flag:
+        hit = _INSPECT_CHART_CACHE.get(cache_key)
+        if hit and (_t.time() - hit[0]) < 25.0:
+            return hit[1]
 
     quote = None
     qfn = getattr(_source, "get_live_quote", None)
-    if callable(qfn):
+    if callable(qfn) and (is_fno or sec_id or ":" in sym):
         try:
             quote = qfn(symbol=sym, security_id=sec_id, exchange_segment=exchange_segment)
         except Exception:  # noqa: BLE001
@@ -1784,34 +2052,47 @@ def api_trademode_inspect(
     contract_exp = (expiry or "").strip()
     is_expired = False
 
-    if _source.name == "fyers" and sym:
+    if _source.name == "fyers" and sym and (is_fno or ":" in sym):
         try:
-            raw = (_source.fetch_fno_history(sym, day, resolution=tf)
+            f_days = 365 if tf == "D" else (30 if (multi and tf in ("15", "60")) else (7 if multi else 2))
+            raw = (_source.fetch_fno_history(sym, day, resolution=("60" if tf == "D" else tf))
                    if is_fno and hasattr(_source, "fetch_fno_history")
-                   else _source.fetch_history(sym, resolution=tf, days=2))
+                   else _source.fetch_history(sym, resolution=tf, days=f_days))
+            by_day: dict[str, list[dict]] = {}
             for c in raw or []:
                 if len(c) >= 5:
                     ts_int = int(c[0])
                     d_ist = datetime.fromtimestamp(ts_int, _IST)
-                    if d_ist.strftime("%Y-%m-%d") == day:
-                        candles.append({
-                            "ts": ts_int, "t": d_ist.strftime("%H:%M"),
+                    d_str = d_ist.strftime("%Y-%m-%d")
+                    if d_str <= day:
+                        by_day.setdefault(d_str, []).append({
+                            "ts": ts_int,
+                            "t": d_str if tf == "D" else d_ist.strftime("%H:%M"),
                             "o": round(float(c[1]), 2), "h": round(float(c[2]), 2),
                             "l": round(float(c[3]), 2), "c": round(float(c[4]), 2),
                         })
+            if by_day:
+                if tf == "D" and is_fno:
+                    candles = _aggregate_daily_candles(by_day)
+                elif multi or tf == "D":
+                    candles = [pt for d in sorted(by_day) for pt in by_day[d]]
+                else:
+                    candles = by_day.get(day) or by_day[max(by_day)]
         except Exception:  # noqa: BLE001
             candles = []
-    elif _source.name == "dhan" and sec_id and exchange_segment:
+    elif _source.name == "dhan" and sec_id and exchange_segment and tf != "D":
         try:
             if _dhan_has_data_plan():
                 inst = "OPTIDX" if ("FNO" in exchange_segment and is_fno) else ("FUTIDX" if "FUT" in sym.upper() else "EQUITY")
+                lookback_d = 7 if (multi and tf in ("5", "15", "60")) else 0
+                from_d = (datetime.strptime(day, "%Y-%m-%d") - timedelta(days=lookback_d)).strftime("%Y-%m-%d")
                 next_day = (datetime.strptime(day, "%Y-%m-%d") + timedelta(days=1)).strftime("%Y-%m-%d")
-                candles = jdhan.fetch_intraday_candles(sec_id, exchange_segment, inst, day, next_day, interval=tf)
+                candles = jdhan.fetch_intraday_candles(sec_id, exchange_segment, inst, from_d, next_day, interval=tf)
         except Exception:  # noqa: BLE001
             candles = []
 
     if is_fno:
-        pub = _fetch_public_option_data(sym, day, interval=tf, expiry_hint=contract_exp)
+        pub = _fetch_public_option_data(sym, day, interval=tf, expiry_hint=contract_exp, multi_day=multi)
         if pub:
             is_expired = bool(pub.get("expired"))
             contract_exp = pub.get("expiry") or contract_exp
@@ -1824,25 +2105,31 @@ def api_trademode_inspect(
 
     underlying = None
     if und and und != "OTHER":
-        underlying = _yahoo_intraday(und, day, interval=f"{tf}m")
+        y_iv = "1d" if tf == "D" else f"{tf}m"
+        underlying = _yahoo_intraday(und, day, interval=y_iv, allow_latest=True, multi_day=multi, exchange=exch_hint)
         if not candles and not is_fno and underlying:
             candles = underlying.get("points") or []
 
+    tf_lbl = "1D" if tf == "D" else ("1H" if tf == "60" else f"{tf}m")
     note = ""
     if candles and is_fno:
         exp_txt = f" · Exp {contract_exp}" if contract_exp else ""
-        note = f"Showing live {tf}m Option Chart{exp_txt} (switches to {und} Spot Chart after expiry)."
-    elif not candles and underlying:
-        note = (
-            f"Contract expired ({contract_exp}) — showing {und} {tf}m Spot OHLC & classic Pivots."
-            if is_expired and contract_exp else
-            f"Showing {und} {tf}m Spot OHLC & classic Pivots"
-            + (f" · Contract LTP ₹{quote['ltp']}" if quote and quote.get("ltp") else "")
-        )
+        note = f"Showing {tf_lbl} Option Chart{exp_txt} (switches to {und} Spot Chart after expiry)."
+    elif underlying and (not is_fno or not candles):
+        from_d = underlying.get("from_date") or underlying.get("date") or day
+        to_d = underlying.get("date") or day
+        span_txt = f"{from_d} → {to_d}" if from_d and to_d and from_d != to_d else (to_d or day)
+        if is_expired and contract_exp:
+            note = f"Contract expired ({contract_exp}) — showing {und} {tf_lbl} Spot Chart ({span_txt})."
+        else:
+            note = (
+                f"Showing {und} {tf_lbl} Chart ({span_txt})"
+                + (f" · Contract LTP ₹{quote['ltp']}" if is_fno and quote and quote.get("ltp") else "")
+            )
     elif not candles:
-        note = "Intraday candles unavailable right now (market closed or symbol not charted)."
+        note = "Chart candles unavailable right now (symbol not mapped or data source rate-limited)."
 
-    return {
+    out = {
         "symbol": sym,
         "underlying_symbol": und,
         "date": day,
@@ -1854,6 +2141,16 @@ def api_trademode_inspect(
         "underlying": underlying,
         "note": note,
     }
+    if candles or underlying:
+        if len(_INSPECT_CHART_CACHE) >= 128:
+            _INSPECT_CHART_CACHE.clear()
+        _INSPECT_CHART_CACHE[cache_key] = (_t.time(), out)
+        if not force_flag:
+            _prewarm_inspect_tfs(
+                sym, und, day, exch_hint, is_fno, contract_exp, sec_id, exchange_segment, multi, tf,
+                _source, _yahoo_intraday, _fetch_public_option_data,
+            )
+    return out
 
 
 @app.post("/api/trademode/killswitch")
