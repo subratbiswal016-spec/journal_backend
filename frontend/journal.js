@@ -1024,6 +1024,14 @@
       return best;
     }
     const _istFmt = new Intl.DateTimeFormat("en-IN", { timeZone: "Asia/Kolkata", hour: "2-digit", minute: "2-digit", hour12: false });
+    const _istDateFmt = new Intl.DateTimeFormat("en-IN", { timeZone: "Asia/Kolkata", day: "2-digit", month: "short", year: "2-digit" });
+    const _istDateTimeFmt = new Intl.DateTimeFormat("en-IN", { timeZone: "Asia/Kolkata", day: "2-digit", month: "short", hour: "2-digit", minute: "2-digit", hour12: false });
+    function _tmiTfLabel(tf) { return tf === "D" ? "1d" : (tf === "60" ? "1h" : `${tf}m`); }
+    function _tmiFmtTime(tsSec, tf, multiSpan) {
+      const d = new Date(Number(tsSec) * 1000);
+      if (tf === "D") return _istDateFmt.format(d);
+      return multiSpan ? _istDateTimeFmt.format(d) : _istFmt.format(d);
+    }
     function _setOhlcBar(label, bar) {
       const el = $("tmOhlcBar");
       if (!el) return;
@@ -1031,10 +1039,13 @@
       const chg = bar.close - bar.open;
       const pct = bar.open ? (chg / bar.open) * 100 : 0;
       const cls = chg >= 0 ? "pos" : "neg";
-      const tStr = typeof bar.time === "number" ? _istFmt.format(new Date(bar.time * 1000)) : (bar.t || "");
+      const tf = _tmState?.tf || "5";
+      const tStr = typeof bar.time === "number"
+        ? _tmiFmtTime(bar.time, tf, !!_tmState?.multiSpan) + (tf === "D" ? "" : " IST")
+        : (bar.t || "");
       el.innerHTML =
         `<b>${esc(label)}</b>` +
-        (tStr ? `<span>${esc(tStr)} IST</span>` : "") +
+        (tStr ? `<span>${esc(tStr)}</span>` : "") +
         `<span>O <b class="${cls}">${fmt(bar.open, 2)}</b></span>` +
         `<span>H <b class="${cls}">${fmt(bar.high, 2)}</b></span>` +
         `<span>L <b class="${cls}">${fmt(bar.low, 2)}</b></span>` +
@@ -1141,6 +1152,9 @@
       if (bars.length < 2) {
         return _drawTrajectoryFallback(_tmState.t, _tmState.ep, _tmState.ex, opts.rawBars || []);
       }
+      const tf = _tmState.tf || "5";
+      const multiSpan = tf === "D" || (bars[bars.length - 1].time - bars[0].time > 50000);
+      _tmState.multiSpan = multiSpan;
       _tmTv = LightweightCharts.createChart(tvEl, {
         width: tvEl.clientWidth || 760,
         height: tvEl.clientHeight || 360,
@@ -1149,10 +1163,10 @@
         crosshair: { mode: LightweightCharts.CrosshairMode.Normal },
         rightPriceScale: { borderColor: grid, scaleMargins: { top: 0.14, bottom: 0.14 } },
         timeScale: {
-          borderColor: grid, timeVisible: true, secondsVisible: false, rightOffset: 4,
-          tickMarkFormatter: (time) => _istFmt.format(new Date(Number(time) * 1000)),
+          borderColor: grid, timeVisible: tf !== "D", secondsVisible: false, rightOffset: 4,
+          tickMarkFormatter: (time) => _tmiFmtTime(time, tf, multiSpan),
         },
-        localization: { timeFormatter: (time) => _istFmt.format(new Date(Number(time) * 1000)) },
+        localization: { timeFormatter: (time) => _tmiFmtTime(time, tf, multiSpan) },
       });
       const series = _tmTv.addCandlestickSeries({
         upColor: upCol, downColor: dnCol, borderUpColor: upCol, borderDownColor: dnCol,
@@ -1209,13 +1223,16 @@
       if (!_tmState) return;
       _clearTradeChart();
       const { t, ep, ex, candles, underlying, mode } = _tmState;
+      const tf = _tmState.tf || "5";
+      const tfLbl = _tmiTfLabel(tf);
+      document.querySelectorAll("#tmTfSeg button").forEach((b) => b.classList.toggle("active", b.dataset.tmTf === tf));
       const seg = $("tmModeSeg"), pivBtn = $("tmPivotBtn");
       const hasOpt = candles && candles.length >= 2;
       const hasUnd = underlying && (underlying.points || []).length >= 2;
       const buttons = [];
       const isOptSym = /\b(CALL|PUT)\b|(?:CE|PE|FUT)$|\s/i.test(t.symbol || "");
-      if (hasOpt) buttons.push(["option", isOptSym ? "Option 5m OHLC" : "Stock 5m OHLC"]);
-      if (hasUnd) buttons.push(["underlying", `${underlying.symbol} 5m OHLC`]);
+      if (hasOpt) buttons.push(["option", `${isOptSym ? "Option" : "Stock"} ${tfLbl} OHLC`]);
+      if (hasUnd) buttons.push(["underlying", `${underlying.symbol} ${tfLbl} OHLC`]);
       if (!hasOpt) buttons.push(["trajectory", "Option Entry → Exit"]);
       if (seg) {
         seg.innerHTML = buttons.map(([id, lbl]) => `<button type="button" class="${mode === id ? "active" : ""}" data-tm-mode="${id}">${esc(lbl)}</button>`).join("");
@@ -1231,13 +1248,64 @@
         pivBtn.classList.toggle("active", !!_tmState.showPivots);
       }
       if (mode === "option" && hasOpt) {
-        _drawTvCandles({ rawBars: candles, priceIsOption: true, label: `${t.symbol} · 5m` });
+        _drawTvCandles({ rawBars: candles, priceIsOption: true, label: `${t.symbol} · ${tfLbl}` });
       } else if (mode === "underlying" && hasUnd) {
-        _drawTvCandles({ rawBars: underlying.points, pivots: underlying.pivots, priceIsOption: false, label: `${underlying.symbol} · 5m` });
+        _drawTvCandles({ rawBars: underlying.points, pivots: underlying.pivots, priceIsOption: false, label: `${underlying.symbol} · ${tfLbl}` });
       } else {
         _drawTrajectoryFallback(t, ep, ex, []);
       }
     }
+    async function _fetchTmChart(force) {
+      if (!_tmState) return;
+      const { t, ep, ex } = _tmState;
+      const tf = _tmState.tf || "5";
+      const tfLbl = _tmiTfLabel(tf);
+      document.querySelectorAll("#tmTfSeg button").forEach((b) => b.classList.toggle("active", b.dataset.tmTf === tf));
+      const cached = !force && _tmState.tfCache?.[tf];
+      if (cached) {
+        if (_tmState.abortCtrl) { try { _tmState.abortCtrl.abort(); } catch (e) { } _tmState.abortCtrl = null; }
+        _tmState.candles = cached.candles;
+        _tmState.underlying = cached.underlying;
+        _tmState.mode = _tmState.candles.length >= 2 ? "option" : (_tmState.underlying?.points?.length >= 2 ? "underlying" : "trajectory");
+        _renderTmView();
+        if ($("tmChartNote")) {
+          $("tmChartNote").textContent = cached.note || "";
+          $("tmChartNote").classList.toggle("hidden", !cached.note);
+        }
+        return;
+      }
+      if (_tmState.abortCtrl) { try { _tmState.abortCtrl.abort(); } catch (e) { } }
+      const ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
+      _tmState.abortCtrl = ctrl;
+      const seq = ++_tmState.fetchSeq;
+      _setOhlcBar(`${t.symbol || "Chart"} · ${tfLbl} (Loading…)`, null);
+      const multi = tf === "60" || tf === "D" ? 1 : 0;
+      try {
+        const qs = `?symbol=${encodeURIComponent(t.symbol || "")}&date=${encodeURIComponent(t.date || "")}` +
+          `&entry_price=${ep}&exit_price=${ex}&entry_time=${encodeURIComponent(t.entry_time || "")}` +
+          `&exit_time=${encodeURIComponent(t.time || "")}&timeframe=${encodeURIComponent(tf)}&history=${multi}`;
+        const d = await (await fetch("/api/journal/trade-chart" + qs, ctrl ? { signal: ctrl.signal } : undefined)).json();
+        if (!_tmState || _tmState.fetchSeq !== seq) return;
+        _tmState.candles = d.candles || [];
+        _tmState.underlying = d.underlying || null;
+        _tmState.tfCache[tf] = { candles: _tmState.candles, underlying: _tmState.underlying, note: d.note || "" };
+        _tmState.mode = _tmState.candles.length >= 2 ? "option" : (_tmState.underlying?.points?.length >= 2 ? "underlying" : "trajectory");
+        _renderTmView();
+        if ($("tmChartNote")) {
+          $("tmChartNote").textContent = d.note || "";
+          $("tmChartNote").classList.toggle("hidden", !d.note);
+        }
+      } catch (e) {
+        if (e && e.name === "AbortError") return;
+      }
+    }
+    if ($("tmTfSeg")) $("tmTfSeg").addEventListener("click", (e) => {
+      const b = e.target.closest("[data-tm-tf]");
+      if (!b || !_tmState) return;
+      if (_tmState.tf === b.dataset.tmTf && _tmState.tfCache?.[_tmState.tf]) return;
+      _tmState.tf = b.dataset.tmTf;
+      _fetchTmChart();
+    });
     if ($("tmPivotBtn")) $("tmPivotBtn").addEventListener("click", () => {
       if (!_tmState) return;
       _tmState.showPivots = !_tmState.showPivots;
@@ -1273,20 +1341,10 @@
       $("tmChartNote").classList.add("hidden");
       if ($("tmModeSeg")) $("tmModeSeg").classList.add("hidden");
       if ($("tmPivotBtn")) $("tmPivotBtn").classList.add("hidden");
-      _tmState = { t, ep, ex, candles: [], underlying: null, mode: "trajectory", showPivots: true };
+      _tmState = { t, ep, ex, tf: "5", multiSpan: false, fetchSeq: 0, abortCtrl: null, tfCache: {}, candles: [], underlying: null, mode: "trajectory", showPivots: true };
       modal.classList.remove("hidden");
       _renderTmView();
-      try {
-        const qs = `?symbol=${encodeURIComponent(t.symbol || "")}&date=${encodeURIComponent(t.date || "")}` +
-          `&entry_price=${ep}&exit_price=${ex}&entry_time=${encodeURIComponent(t.entry_time || "")}&exit_time=${encodeURIComponent(t.time || "")}`;
-        const d = await (await fetch("/api/journal/trade-chart" + qs)).json();
-        if (!_tmState || _tmState.t !== t) return;
-        _tmState.candles = d.candles || [];
-        _tmState.underlying = d.underlying || null;
-        _tmState.mode = _tmState.candles.length >= 2 ? "option" : (_tmState.underlying?.points?.length >= 2 ? "underlying" : "trajectory");
-        _renderTmView();
-        if (d.note) { $("tmChartNote").textContent = d.note; $("tmChartNote").classList.remove("hidden"); }
-      } catch (e) { /* keep trajectory fallback */ }
+      _fetchTmChart();
     }
 
     // ---------------------------------------------------------- screener
@@ -1652,7 +1710,16 @@
       const sym = row.dataset.sym, disp = row.dataset.disp || sym;
       analyzeStock(sym, { t: disp, f: sym, e: sym.startsWith("BSE:") ? "BSE" : "NSE" });
     });
+    let _anaTv = null, _anaSeries = null, _anaRo = null, _anaChartState = null;
+    function _clearAnaChart() {
+      if (_anaRo) { try { _anaRo.disconnect(); } catch (e) { } _anaRo = null; }
+      if (_anaTv) { try { _anaTv.remove(); } catch (e) { } _anaTv = null; }
+      _anaSeries = null;
+    }
     function closeAnalyze() {
+      if (_anaChartState?.abortCtrl) { try { _anaChartState.abortCtrl.abort(); } catch (e) { } }
+      _clearAnaChart();
+      _anaChartState = null;
       $("analyzeModal").classList.add("hidden");
       if (anaChart) { anaChart.destroy(); anaChart = null; }
     }
@@ -1698,7 +1765,7 @@
           const sym = it.t || it, nm = it.n && it.n !== sym ? it.n : "", ex = it.e || "NSE";
           return `<div class="hs-item${i === searchActive ? " active" : ""}" data-idx="${i}">` +
             `<span class="hs-left"><span class="hs-sym">${esc(sym)}</span>${nm ? `<span class="hs-name">${esc(nm)}</span>` : ""}</span>` +
-            `<span class="hs-exch">${esc(ex)}</span></div>`;
+            `<span class="hs-right"><button type="button" class="hs-chart-btn" data-chart-idx="${i}" title="Open interactive chart (previous &amp; latest)">📈 Chart</button><span class="hs-exch">${esc(ex)}</span></span></div>`;
         }).join("");
         box.classList.remove("hidden");
       }
@@ -1750,6 +1817,22 @@
         else if (e.key === "Escape") { hide(); }
       });
       box.addEventListener("mousedown", (e) => {
+        const cBtn = e.target.closest("[data-chart-idx]");
+        if (cBtn) {
+          e.preventDefault();
+          e.stopPropagation();
+          const it = searchMatches[Number(cBtn.dataset.chartIdx)];
+          if (it) {
+            inp.value = ""; searchMatches = []; hide(); inp.blur();
+            window.openStockChart?.({
+              symbol: it.t || it,
+              reqSymbol: it.f || "",
+              name: it.n || "",
+              exchange: it.e || "NSE",
+            });
+          }
+          return;
+        }
         const it = e.target.closest(".hs-item");
         if (it) { e.preventDefault(); pick(searchMatches[Number(it.dataset.idx)]); }
       });
@@ -1786,13 +1869,215 @@
 
     let anaState = null;            // {sym, tech, fund, fundLoading, tab}
 
+    function _anaSetOhlc(label, bar) {
+      const el = $("anaOhlcBar");
+      if (!el) return;
+      if (!bar) { el.innerHTML = esc(label || ""); return; }
+      const chg = bar.close - bar.open;
+      const pct = bar.open ? (chg / bar.open) * 100 : 0;
+      const cls = chg >= 0 ? "pos" : "neg";
+      const tf = _anaChartState?.tf || "5";
+      const tStr = typeof bar.time === "number"
+        ? _tmiFmtTime(bar.time, tf, !!_anaChartState?.multiSpan) + (tf === "D" ? "" : " IST")
+        : (bar.t || "");
+      el.innerHTML =
+        `<b>${esc(label)}</b>` +
+        (tStr ? `<span>${esc(tStr)}</span>` : "") +
+        `<span>O <b class="${cls}">${fmt(bar.open, 2)}</b></span>` +
+        `<span>H <b class="${cls}">${fmt(bar.high, 2)}</b></span>` +
+        `<span>L <b class="${cls}">${fmt(bar.low, 2)}</b></span>` +
+        `<span>C <b class="${cls}">${fmt(bar.close, 2)}</b></span>` +
+        `<span class="${cls}">${chg >= 0 ? "+" : ""}${fmt(chg, 2)} (${pct >= 0 ? "+" : ""}${pct.toFixed(2)}%)</span>`;
+    }
+    function _anaRenderChart() {
+      if (!_anaChartState) return;
+      _clearAnaChart();
+      const tvEl = $("anaTvChart"), emptyEl = $("anaChartEmpty"), pivBtn = $("anaPivotBtn");
+      const tf = _anaChartState.tf || "5";
+      const tfLbl = _tmiTfLabel(tf);
+      document.querySelectorAll("#anaTfSeg button").forEach((b) => b.classList.toggle("active", b.dataset.anaTf === tf));
+      if (pivBtn) {
+        pivBtn.classList.toggle("hidden", !_anaChartState.pivots);
+        pivBtn.classList.toggle("active", !!_anaChartState.showPivots);
+      }
+      const rawBars = _anaChartState.bars || [];
+      const label = `${_anaChartState.dispSym} · ${tfLbl}`;
+      if (!tvEl || typeof LightweightCharts === "undefined" || rawBars.length < 2) {
+        if (emptyEl) {
+          emptyEl.textContent = _anaChartState.loading ? "Loading interactive chart…" : "No chart candles available right now.";
+          emptyEl.classList.remove("hidden");
+        }
+        _anaSetOhlc(label, null);
+        return;
+      }
+      if (emptyEl) emptyEl.classList.add("hidden");
+      const cs = getComputedStyle(document.documentElement);
+      const bg = (cs.getPropertyValue("--panel-2") || "#131722").trim();
+      const muted = (cs.getPropertyValue("--muted") || "#787b86").trim();
+      const grid = (cs.getPropertyValue("--line") || "rgba(128,128,128,0.14)").trim();
+      const upCol = (cs.getPropertyValue("--put") || "#089981").trim();
+      const dnCol = (cs.getPropertyValue("--call") || "#f23645").trim();
+      const seen = new Set(), bars = [];
+      for (const p of rawBars) {
+        const time = Number(p.ts);
+        if (!time || seen.has(time) || p.o == null || p.c == null) continue;
+        seen.add(time);
+        bars.push({ time, open: +p.o, high: +p.h, low: +p.l, close: +p.c, t: p.t });
+      }
+      bars.sort((a, b) => a.time - b.time);
+      if (bars.length < 2) { if (emptyEl) emptyEl.classList.remove("hidden"); return; }
+      const multiSpan = tf === "D" || (bars[bars.length - 1].time - bars[0].time > 50000);
+      _anaChartState.multiSpan = multiSpan;
+      _anaTv = LightweightCharts.createChart(tvEl, {
+        width: tvEl.clientWidth || 820,
+        height: tvEl.clientHeight || 270,
+        layout: { background: { color: bg }, textColor: muted, fontFamily: "system-ui, -apple-system, sans-serif", fontSize: 11 },
+        grid: { vertLines: { color: grid, style: 1 }, horzLines: { color: grid, style: 1 } },
+        crosshair: { mode: LightweightCharts.CrosshairMode.Normal },
+        rightPriceScale: { borderColor: grid, scaleMargins: { top: 0.12, bottom: 0.12 } },
+        timeScale: {
+          borderColor: grid, timeVisible: tf !== "D", secondsVisible: false, rightOffset: 4,
+          tickMarkFormatter: (time) => _tmiFmtTime(time, tf, multiSpan),
+        },
+        localization: { timeFormatter: (time) => _tmiFmtTime(time, tf, multiSpan) },
+      });
+      _anaSeries = _anaTv.addCandlestickSeries({
+        upColor: upCol, downColor: dnCol, borderUpColor: upCol, borderDownColor: dnCol,
+        wickUpColor: upCol, wickDownColor: dnCol,
+      });
+      _anaSeries.setData(bars);
+      if (_anaChartState.showPivots && _anaChartState.pivots) {
+        const pv = _anaChartState.pivots;
+        [["r3", "R3", "#2563eb"], ["r2", "R2", "#2563eb"], ["r1", "R1", "#3b82f6"], ["p", "P", "#60a5fa"], ["s1", "S1", "#3b82f6"], ["s2", "S2", "#2563eb"], ["pdh", "PDH", "#f59e0b"], ["pdl", "PDL", "#06b6d4"]]
+          .forEach(([k, lbl, col]) => {
+            if (pv[k] != null) _anaSeries.createPriceLine({ price: +pv[k], color: col, lineWidth: k === "p" ? 2 : 1, lineStyle: 2, axisLabelVisible: true, title: lbl });
+          });
+      }
+      _anaTv.timeScale().fitContent();
+      const last = bars[bars.length - 1];
+      _anaSetOhlc(label, last);
+      _anaTv.subscribeCrosshairMove((param) => {
+        const d = param && param.seriesData ? param.seriesData.get(_anaSeries) : null;
+        _anaSetOhlc(label, d || last);
+      });
+      if (typeof ResizeObserver !== "undefined") {
+        _anaRo = new ResizeObserver(() => {
+          if (_anaTv && tvEl.clientWidth > 0) _anaTv.applyOptions({ width: tvEl.clientWidth, height: tvEl.clientHeight });
+        });
+        _anaRo.observe(tvEl);
+      }
+    }
+    async function _anaFetchChart(force) {
+      if (!_anaChartState) return;
+      const tf = _anaChartState.tf || "5";
+      const tfLbl = _tmiTfLabel(tf);
+      document.querySelectorAll("#anaTfSeg button").forEach((b) => b.classList.toggle("active", b.dataset.anaTf === tf));
+      const cached = !force && _anaChartState.tfCache?.[tf];
+      if (cached) {
+        if (_anaChartState.abortCtrl) { try { _anaChartState.abortCtrl.abort(); } catch (e) { } _anaChartState.abortCtrl = null; }
+        _anaChartState.loading = false;
+        _anaChartState.bars = cached.bars;
+        _anaChartState.pivots = cached.pivots;
+        if ($("anaCandleNote")) {
+          $("anaCandleNote").textContent = cached.note || "";
+          $("anaCandleNote").classList.toggle("hidden", !cached.note);
+        }
+        _anaRenderChart();
+        return;
+      }
+      if (_anaChartState.abortCtrl) { try { _anaChartState.abortCtrl.abort(); } catch (e) { } }
+      const ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
+      _anaChartState.abortCtrl = ctrl;
+      const seq = ++_anaChartState.fetchSeq;
+      _anaChartState.loading = true;
+      _anaSetOhlc(`${_anaChartState.dispSym} · ${tfLbl} (Loading…)`, null);
+      if ($("anaTvChart")) $("anaTvChart").style.opacity = "0.6";
+      try {
+        const qs = `?symbol=${encodeURIComponent(_anaChartState.apiSym)}&timeframe=${encodeURIComponent(tf)}&history=1&force=${force ? 1 : 0}`;
+        const d = await (await fetch("/api/trademode/inspect" + qs, ctrl ? { signal: ctrl.signal } : undefined)).json();
+        if (!_anaChartState || _anaChartState.fetchSeq !== seq) return;
+        if ($("anaTvChart")) $("anaTvChart").style.opacity = "1";
+        _anaChartState.loading = false;
+        const bars = (d.candles && d.candles.length ? d.candles : d.underlying?.points) || [];
+        const pivots = d.underlying?.pivots || null;
+        _anaChartState.bars = bars;
+        _anaChartState.pivots = pivots;
+        _anaChartState.tfCache[tf] = { bars, pivots, note: d.note || "" };
+        if ($("anaCandleNote")) {
+          $("anaCandleNote").textContent = d.note || "";
+          $("anaCandleNote").classList.toggle("hidden", !d.note);
+        }
+        _anaRenderChart();
+      } catch (e) {
+        if (e && e.name === "AbortError") return;
+        if (_anaChartState && _anaChartState.fetchSeq === seq) {
+          if ($("anaTvChart")) $("anaTvChart").style.opacity = "1";
+          _anaChartState.loading = false;
+          _anaRenderChart();
+        }
+      }
+    }
+    if ($("anaTfSeg")) $("anaTfSeg").addEventListener("click", (e) => {
+      const b = e.target.closest("[data-ana-tf]");
+      if (!b || !_anaChartState) return;
+      if (_anaChartState.tf === b.dataset.anaTf && _anaChartState.tfCache?.[_anaChartState.tf]) return;
+      _anaChartState.tf = b.dataset.anaTf;
+      _anaFetchChart();
+    });
+    if ($("anaPivotBtn")) $("anaPivotBtn").addEventListener("click", () => {
+      if (!_anaChartState) return;
+      _anaChartState.showPivots = !_anaChartState.showPivots;
+      _anaRenderChart();
+    });
+
     async function analyzeStock(symIn, meta) {
       const raw = (symIn || "").toUpperCase();
       const sym = (meta && meta.t) || (raw.includes(":") ? raw.split(":")[1].replace(/-(EQ|BE|SM|ST|BZ|A|B|T|X|XT|Z|M|MT|P)$/, "") : raw);
       const reqSym = (meta && meta.f) || raw;
-      anaState = { sym, tech: null, fund: null, fundLoading: true, tab: "tech" };
+      const exch = (meta && meta.e) || (raw.startsWith("BSE:") ? "BSE" : "NSE");
+      anaState = { sym, reqSym, exch, name: (meta && meta.n) || sym, tech: null, fund: null, fundLoading: true, tab: "tech" };
       $("anaTitle").textContent = meta && meta.e ? `${sym} · ${meta.e}` : sym;
+      const chartBtn = $("anaChartOpenBtn");
+      if (chartBtn) {
+        chartBtn.classList.remove("hidden");
+        chartBtn.onclick = () => {
+          $("analyzeModal").classList.add("hidden");
+          const st = anaState;
+          const t = st?.tech || {}, f = st?.fund || {};
+          closeAnalyze();
+          window.openStockChart?.({
+            symbol: st?.sym || sym,
+            reqSymbol: st?.reqSym || reqSym,
+            name: (f.ok && f.name) ? f.name : (st?.name || sym),
+            exchange: st?.exch || exch,
+            price: (t.ok && t.price != null) ? t.price : null,
+            chg_pct: (t.ok && t.chg_pct != null) ? t.chg_pct : null,
+            signal: t.ok ? t.signal : "",
+          });
+        };
+      }
+      if ($("anaTop")) {
+        $("anaTop").innerHTML = `<div class="ana-top"><div class="ana-id"><div class="ana-name">${esc(anaState.name)}</div><div class="ana-ind">${esc(sym)} · ${esc(exch)}</div></div></div>`;
+      }
+      if (_anaChartState?.abortCtrl) { try { _anaChartState.abortCtrl.abort(); } catch (e) { } }
+      _anaChartState = {
+        dispSym: sym,
+        apiSym: reqSym || (exch === "BSE" ? `BSE:${sym}` : sym),
+        tf: "5",
+        multiSpan: false,
+        showPivots: true,
+        loading: true,
+        bars: [],
+        pivots: null,
+        fetchSeq: 0,
+        abortCtrl: null,
+        tfCache: {},
+      };
+      $("anaCandleNote")?.classList.add("hidden");
+      if ($("anaTvChart")) $("anaTvChart").style.opacity = "1";
       $("analyzeModal").classList.remove("hidden");
+      _anaRenderChart();
+      _anaFetchChart();
       $("anaBody").innerHTML = `<p class="modal-sub">Loading ${esc(sym)}…</p>`;
 
       // Fundamentals (Screener/Yahoo) and technicals (Fyers/Yahoo) are independent — fetch both in parallel.
@@ -1817,24 +2102,25 @@
     function renderAnalysisShell() {
       const s = anaState; if (!s) return;
       const t = s.tech || {}, f = s.fund || {};
-      const name = (f.ok && f.name) ? f.name : s.sym;
+      const name = (f.ok && f.name) ? f.name : (s.name || s.sym);
       const sig = t.ok ? t.signal : null;
       const scls = /bull/i.test(sig || "") ? "bull" : /bear/i.test(sig || "") ? "bear" : "flat";
       const price = (t.ok && t.price != null) ? t.price : null;
       const chg = (t.ok && t.chg_pct != null) ? t.chg_pct : null;
       $("anaTitle").textContent = s.sym;
 
-      let html = `<div class="ana-top">` +
+      const topHtml = `<div class="ana-top">` +
         `<div class="ana-id"><div class="ana-name">${esc(name)}</div>` +
-        `<div class="ana-ind">${esc(s.sym)} · NSE</div></div>` +
+        `<div class="ana-ind">${esc(s.sym)} · ${esc(s.exch || "NSE")}</div></div>` +
         `<div class="ana-px">` +
         (price != null ? `<div class="ana-price">${money(price)}</div>` : "") +
         (chg != null ? `<div class="ana-trend ${chg >= 0 ? "pos" : "neg"}">${chg >= 0 ? "+" : ""}${fmt(chg, 2)}%</div>` : "") +
         (sig ? `<span class="sig ${scls}">${esc(sig)}</span>` : "") +
         `</div></div>`;
+      if ($("anaTop")) $("anaTop").innerHTML = topHtml;
 
       // Two columns: technicals on the left, fundamentals on the right.
-      html += `<div class="ana-cols">`;
+      let html = `<div class="ana-cols">`;
       html += `<div class="ana-col"><div class="ana-colh">📊 Technicals</div>` + techTabHtml(t, scls) + `</div>`;
       html += `<div class="ana-col"><div class="ana-colh">💰 Fundamentals</div>` +
         (s.fundLoading ? `<p class="modal-sub">Loading fundamentals…</p>` : fundTabHtml(f, s.sym)) +
@@ -3918,10 +4204,12 @@
       const chg = bar.close - bar.open;
       const pct = bar.open ? (chg / bar.open) * 100 : 0;
       const cls = chg >= 0 ? "pos" : "neg";
-      const tStr = typeof bar.time === "number" ? _istFmt.format(new Date(bar.time * 1000)) : (bar.t || "");
+      const tStr = typeof bar.time === "number"
+        ? _tmiFmtTime(bar.time, _tmiState?.tf, !!_tmiState?.multiSpan) + (_tmiState?.tf === "D" ? "" : " IST")
+        : (bar.t || "");
       el.innerHTML =
         `<b>${esc(label)}</b>` +
-        (tStr ? `<span>${esc(tStr)} IST</span>` : "") +
+        (tStr ? `<span>${esc(tStr)}</span>` : "") +
         `<span>O <b class="${cls}">${fmt(bar.open, 2)}</b></span>` +
         `<span>H <b class="${cls}">${fmt(bar.high, 2)}</b></span>` +
         `<span>L <b class="${cls}">${fmt(bar.low, 2)}</b></span>` +
@@ -3953,9 +4241,13 @@
       const hasCon = (_tmiState.candles || []).length >= 2;
       const hasUnd = _tmiState.underlying && (_tmiState.underlying.points || []).length >= 2;
       const undSym = _tmiState.underlying?.symbol || _tmiState.underlying_symbol || "Spot";
+      const tfLbl = _tmiTfLabel(_tmiState.tf);
+      const dispSym = _tmiState.item?.display_symbol || _tmiState.symbol;
       const buttons = [];
-      if (hasCon) buttons.push(["contract", `${_tmiState.symbol.split(":").pop().slice(0, 22)} · ${_tmiState.tf}m`]);
-      if (hasUnd) buttons.push(["underlying", `${undSym} ${_tmiState.tf}m Spot`]);
+      const isDirectSpotOrStock = _tmiState.kind === "spot" || _tmiState.kind === "stock";
+      if (hasCon && !isDirectSpotOrStock) buttons.push(["contract", `${dispSym.split(":").pop().slice(0, 22)} · ${tfLbl}`]);
+      if (hasUnd) buttons.push(["underlying", `${undSym} ${tfLbl}${_tmiState.kind === "stock" ? "" : " Spot"}`]);
+      else if (hasCon) buttons.push(["contract", `${dispSym.split(":").pop().slice(0, 22)} · ${tfLbl}`]);
       if (!hasCon && !hasUnd) _tmiState.mode = "none";
       else if (_tmiState.mode === "contract" && !hasCon) _tmiState.mode = "underlying";
       else if (_tmiState.mode === "underlying" && !hasUnd) _tmiState.mode = "contract";
@@ -3969,16 +4261,16 @@
         }));
       }
       if (pivBtn) {
-        const showP = _tmiState.mode === "underlying" && !!(_tmiState.underlying && _tmiState.underlying.pivots);
+        const showP = (_tmiState.mode === "underlying" || _tmiState.kind === "spot" || _tmiState.kind === "stock") && !!(_tmiState.underlying && _tmiState.underlying.pivots);
         pivBtn.classList.toggle("hidden", !showP);
         pivBtn.classList.toggle("active", !!_tmiState.showPivots);
       }
       document.querySelectorAll("#tmiTfSeg button").forEach((b) => b.classList.toggle("active", b.dataset.tmiTf === _tmiState.tf));
       const rawBars = _tmiState.mode === "contract" ? (_tmiState.candles || []) : (_tmiState.underlying?.points || []);
-      const label = _tmiState.mode === "contract" ? `${_tmiState.symbol} · ${_tmiState.tf}m` : `${undSym} · ${_tmiState.tf}m Spot`;
+      const label = _tmiState.mode === "contract" ? `${dispSym} · ${tfLbl}` : `${undSym} · ${tfLbl}${_tmiState.kind === "stock" ? "" : " Spot"}`;
       if (!tvEl || typeof LightweightCharts === "undefined" || rawBars.length < 2) {
         if (emptyEl) {
-          emptyEl.textContent = _tmiState.loadingChart ? "Loading live intraday chart…" : "No intraday candles available for this symbol right now.";
+          emptyEl.textContent = _tmiState.loadingChart ? "Loading chart history…" : "Chart candles unavailable for this symbol right now.";
           emptyEl.classList.remove("hidden");
         }
         _tmiSetOhlc(label, null);
@@ -4000,6 +4292,8 @@
       }
       bars.sort((a, b) => a.time - b.time);
       if (bars.length < 2) { if (emptyEl) emptyEl.classList.remove("hidden"); return; }
+      const multiSpan = _tmiState.tf === "D" || (bars[bars.length - 1].time - bars[0].time > 50000);
+      _tmiState.multiSpan = multiSpan;
       _tmiTv = LightweightCharts.createChart(tvEl, {
         width: tvEl.clientWidth || 760,
         height: tvEl.clientHeight || 310,
@@ -4008,22 +4302,26 @@
         crosshair: { mode: LightweightCharts.CrosshairMode.Normal },
         rightPriceScale: { borderColor: grid, scaleMargins: { top: 0.14, bottom: 0.14 } },
         timeScale: {
-          borderColor: grid, timeVisible: true, secondsVisible: false, rightOffset: 4,
-          tickMarkFormatter: (time) => _istFmt.format(new Date(Number(time) * 1000)),
+          borderColor: grid, timeVisible: _tmiState.tf !== "D", secondsVisible: false, rightOffset: 4,
+          tickMarkFormatter: (time) => _tmiFmtTime(time, _tmiState.tf, multiSpan),
         },
-        localization: { timeFormatter: (time) => _istFmt.format(new Date(Number(time) * 1000)) },
+        localization: { timeFormatter: (time) => _tmiFmtTime(time, _tmiState.tf, multiSpan) },
       });
       _tmiSeries = _tmiTv.addCandlestickSeries({
         upColor: upCol, downColor: dnCol, borderUpColor: upCol, borderDownColor: dnCol,
         wickUpColor: upCol, wickDownColor: dnCol,
       });
       _tmiSeries.setData(bars);
-      if (_tmiState.mode === "underlying" && _tmiState.showPivots && _tmiState.underlying?.pivots) {
+      if ((_tmiState.mode === "underlying" || _tmiState.kind === "spot" || _tmiState.kind === "stock") && _tmiState.showPivots && _tmiState.underlying?.pivots) {
         const pv = _tmiState.underlying.pivots;
         [["r3", "R3", "#2563eb"], ["r2", "R2", "#2563eb"], ["r1", "R1", "#3b82f6"], ["p", "P", "#60a5fa"], ["s1", "S1", "#3b82f6"], ["s2", "S2", "#2563eb"]]
           .forEach(([k, lbl, col]) => {
             if (pv[k] != null) _tmiSeries.createPriceLine({ price: +pv[k], color: col, lineWidth: k === "p" ? 2 : 1, lineStyle: 2, axisLabelVisible: true, title: lbl });
           });
+        if (_tmiState.kind === "spot" && _tmiState.item) {
+          if (_tmiState.item.support) _tmiSeries.createPriceLine({ price: +_tmiState.item.support, color: upCol, lineWidth: 2, lineStyle: 3, axisLabelVisible: true, title: "OI Support" });
+          if (_tmiState.item.resistance) _tmiSeries.createPriceLine({ price: +_tmiState.item.resistance, color: dnCol, lineWidth: 2, lineStyle: 3, axisLabelVisible: true, title: "OI Resist" });
+        }
       } else {
         _tmiSyncChartLines();
       }
@@ -4041,25 +4339,59 @@
         _tmiRo.observe(tvEl);
       }
     }
-    async function _tmiFetchChart() {
+    async function _tmiFetchChart(force) {
       if (!_tmiState) return;
+      const tf = _tmiState.tf || "5";
+      const tfLbl = _tmiTfLabel(tf);
+      document.querySelectorAll("#tmiTfSeg button").forEach((b) => b.classList.toggle("active", b.dataset.tmiTf === tf));
+      const cached = !force && _tmiState.tfCache?.[tf];
+      if (cached) {
+        if (_tmiState.abortCtrl) { try { _tmiState.abortCtrl.abort(); } catch (e) { } _tmiState.abortCtrl = null; }
+        _tmiState.loadingChart = false;
+        _tmiState.candles = cached.candles;
+        _tmiState.underlying = cached.underlying;
+        _tmiState.underlying_symbol = cached.underlying_symbol;
+        if (cached.quote && cached.quote.ltp) _tmiState.quote = cached.quote;
+        _tmiState.mode = _tmiState.candles.length >= 2 ? "contract" : (_tmiState.underlying?.points?.length >= 2 ? "underlying" : "none");
+        if ($("tmiChartNote")) {
+          $("tmiChartNote").textContent = cached.note || "";
+          $("tmiChartNote").classList.toggle("hidden", !cached.note);
+        }
+        _tmiRenderChart();
+        _tmiRenderDetails();
+        return;
+      }
+      if (_tmiState.abortCtrl) { try { _tmiState.abortCtrl.abort(); } catch (e) { } }
+      const ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
+      _tmiState.abortCtrl = ctrl;
       const seq = ++_tmiState.fetchSeq;
       _tmiState.loadingChart = true;
+      const dispSym = _tmiState.item?.display_symbol || _tmiState.underlying?.symbol || _tmiState.symbol || "Chart";
+      _tmiSetOhlc(`${dispSym} · ${tfLbl} (Loading…)`, null);
+      if ($("tmiTvChart")) $("tmiTvChart").style.opacity = "0.6";
       const { pos, ord } = _tmiResolveCtx();
       const secId = pos?.security_id || ord?.security_id || _tmiState.item?.security_id || "";
       const seg = pos?.exchange_segment || ord?.exchange_segment || _tmiState.item?.exchange_segment || "";
       const exp = pos?.drv_expiry || ord?.drv_expiry || _tmiState.item?.drv_expiry || "";
       try {
         const qs = `?symbol=${encodeURIComponent(_tmiState.symbol)}&date=${encodeURIComponent(tmData?.today || "")}` +
-          `&timeframe=${encodeURIComponent(_tmiState.tf)}&sec_id=${encodeURIComponent(secId)}` +
-          `&exchange_segment=${encodeURIComponent(seg)}&expiry=${encodeURIComponent(exp)}`;
-        const d = await (await fetch("/api/trademode/inspect" + qs)).json();
+          `&timeframe=${encodeURIComponent(tf)}&history=${_tmiState.multi ? 1 : 0}&force=${force ? 1 : 0}` +
+          `&sec_id=${encodeURIComponent(secId)}&exchange_segment=${encodeURIComponent(seg)}&expiry=${encodeURIComponent(exp)}`;
+        const d = await (await fetch("/api/trademode/inspect" + qs, ctrl ? { signal: ctrl.signal } : undefined)).json();
         if (!_tmiState || _tmiState.fetchSeq !== seq) return;
+        if ($("tmiTvChart")) $("tmiTvChart").style.opacity = "1";
         _tmiState.loadingChart = false;
         _tmiState.candles = d.candles || [];
         _tmiState.underlying = d.underlying || null;
         _tmiState.underlying_symbol = d.underlying_symbol || "";
         if (d.quote && d.quote.ltp) _tmiState.quote = d.quote;
+        _tmiState.tfCache[tf] = {
+          candles: _tmiState.candles,
+          underlying: _tmiState.underlying,
+          underlying_symbol: _tmiState.underlying_symbol,
+          quote: d.quote || null,
+          note: d.note || "",
+        };
         _tmiState.mode = _tmiState.candles.length >= 2 ? "contract" : (_tmiState.underlying?.points?.length >= 2 ? "underlying" : "none");
         if ($("tmiChartNote")) {
           $("tmiChartNote").textContent = d.note || "";
@@ -4068,7 +4400,9 @@
         _tmiRenderChart();
         _tmiRenderDetails();
       } catch (e) {
+        if (e && e.name === "AbortError") return;
         if (_tmiState && _tmiState.fetchSeq === seq) {
+          if ($("tmiTvChart")) $("tmiTvChart").style.opacity = "1";
           _tmiState.loadingChart = false;
           _tmiRenderChart();
         }
@@ -4128,6 +4462,63 @@
 
       const cell = (k, v, cls) => `<div class="tm-cell"><div class="k">${k}</div><div class="v ${cls || ""}">${v}</div></div>`;
       let html = "";
+      if (_tmiState.kind === "spot") {
+        const sp = _tmiState.item || {};
+        const chg = Number(sp.chg || 0), chgP = Number(sp.chg_pct || 0);
+        const sessDate = _tmiState.underlying?.date || tmData?.today || "";
+        const fromDate = _tmiState.underlying?.from_date || sessDate;
+        const rangeLbl = (fromDate && sessDate && fromDate !== sessDate) ? `${fromDate} → ${sessDate}` : (sessDate || "—");
+        $("tmiSide").textContent = (sp.bias || "SPOT").toUpperCase();
+        $("tmiSide").className = "sig " + (chg >= 0 ? "bull" : "bear");
+        $("tmiStatusBadge").textContent = sp.expiry ? `Exp ${sp.expiry}` : "INDEX";
+        $("tmiStatusBadge").className = "badge";
+        $("tmiStatusBadge").classList.remove("hidden");
+        $("tmiPnl").textContent = `${fmt(sp.spot, 2)} (${chg >= 0 ? "+" : ""}${fmt(chgP, 2)}%)`;
+        $("tmiPnl").className = "tm-pnl " + (chg >= 0 ? "pos" : "neg");
+        $("tmiSub").textContent = ["Index Spot Chart", rangeLbl !== "—" ? rangeLbl : "", sp.expiry ? `Expiry ${sp.expiry}` : ""].filter(Boolean).join(" · ");
+        html += cell("Spot Price", fmt(sp.spot, 2)) +
+          cell("ATM Strike", fmt(sp.atm)) +
+          cell("PCR", sp.pcr != null ? fmt(sp.pcr, 2) + (sp.bias ? ` (${esc(sp.bias)})` : "") : "—") +
+          cell("Max Pain", fmt(sp.max_pain)) +
+          cell("OI Support (Put)", fmt(sp.support), "pos") +
+          cell("OI Resistance (Call)", fmt(sp.resistance), "neg") +
+          cell("Day Change", `${chg >= 0 ? "+" : ""}${fmt(chg, 2)} (${chg >= 0 ? "+" : ""}${fmt(chgP, 2)}%)`, chg >= 0 ? "pos" : "neg") +
+          cell("Chart Range", esc(rangeLbl));
+        $("tmiDetails").innerHTML = html;
+        return;
+      }
+      if (_tmiState.kind === "stock") {
+        const stk = _tmiState.item || {};
+        const bars = (_tmiState.candles?.length ? _tmiState.candles : _tmiState.underlying?.points) || [];
+        const firstB = bars[0], lastB = bars[bars.length - 1];
+        const refPx = Number(_tmiState.quote?.ltp || stk.price || lastB?.c || 0);
+        let chgP = stk.chg_pct != null ? Number(stk.chg_pct) : null;
+        if (chgP == null && lastB && firstB && firstB.o) chgP = ((lastB.c - firstB.o) / firstB.o) * 100;
+        const pHigh = bars.length ? Math.max(...bars.map((b) => Number(b.h || 0))) : null;
+        const pLow = bars.length ? Math.min(...bars.map((b) => Number(b.l || Infinity))) : null;
+        const fromD = _tmiState.underlying?.from_date || "";
+        const toD = _tmiState.underlying?.date || "";
+        const rangeLbl = (fromD && toD && fromD !== toD) ? `${fromD} → ${toD}` : (toD || "—");
+        $("tmiTitle").textContent = stk.display_symbol || _tmiState.symbol || "Stock";
+        $("tmiSide").textContent = stk.signal ? String(stk.signal).toUpperCase() : (chgP != null ? (chgP >= 0 ? "BULLISH" : "BEARISH") : "EQUITY");
+        $("tmiSide").className = "sig " + (chgP == null ? "" : (chgP >= 0 ? "bull" : "bear"));
+        $("tmiStatusBadge").textContent = stk.exchange || "NSE";
+        $("tmiStatusBadge").className = "badge";
+        $("tmiStatusBadge").classList.remove("hidden");
+        $("tmiPnl").textContent = refPx > 0 ? `₹${fmt(refPx, 2)}${chgP != null ? ` (${chgP >= 0 ? "+" : ""}${fmt(chgP, 2)}%)` : ""}` : "—";
+        $("tmiPnl").className = "tm-pnl " + (chgP == null ? "" : (chgP >= 0 ? "pos" : "neg"));
+        $("tmiSub").textContent = [stk.name && stk.name !== stk.display_symbol ? stk.name : "", stk.exchange || "NSE", `${_tmiTfLabel(_tmiState.tf)} Chart`, rangeLbl !== "—" ? rangeLbl : ""].filter(Boolean).join(" · ");
+        html += cell("Latest Price", refPx > 0 ? `₹${fmt(refPx, 2)}` : "—") +
+          cell("Period / Day Move", chgP != null ? `${chgP >= 0 ? "+" : ""}${fmt(chgP, 2)}%` : "—", chgP == null ? "" : (chgP >= 0 ? "pos" : "neg")) +
+          cell("Period High", pHigh ? `₹${fmt(pHigh, 2)}` : "—", "pos") +
+          cell("Period Low", (pLow && pLow < Infinity) ? `₹${fmt(pLow, 2)}` : "—", "neg") +
+          cell("Latest Open", lastB?.o != null ? `₹${fmt(lastB.o, 2)}` : "—") +
+          cell("Latest Close", lastB?.c != null ? `₹${fmt(lastB.c, 2)}` : "—") +
+          cell("Chart Range", esc(rangeLbl)) +
+          cell("Candles", bars.length ? `${bars.length} bars` : "—");
+        $("tmiDetails").innerHTML = html;
+        return;
+      }
       html += cell("Capital Used", capUsed > 0 ? inr(capUsed) : "—");
       if (pos) {
         html += cell("Running P&L", `${signed(runPnl)}`, runPnl >= 0 ? "pos" : "neg");
@@ -4186,6 +4577,7 @@
     function _tmiRenderActions() {
       const el = $("tmiActions");
       if (!el || !_tmiState) return;
+      if (_tmiState.kind === "spot" || _tmiState.kind === "stock") { el.innerHTML = ""; return; }
       const { pos, ord, quote } = _tmiResolveCtx();
       const ctrl = tmData?.controls || {};
       let html = "";
@@ -4261,6 +4653,7 @@
     function _tmiRenderRelated() {
       const el = $("tmiRelated");
       if (!el || !_tmiState) return;
+      if (_tmiState.kind === "spot" || _tmiState.kind === "stock") { el.innerHTML = ""; return; }
       const { relOrders, relTrades } = _tmiResolveCtx();
       const ctrl = tmData?.controls || {};
       let html = "";
@@ -4297,17 +4690,22 @@
         symbol: String(item.symbol || ""),
         item,
         tf: "5",
-        mode: "contract",
+        multi: kind === "spot" || kind === "stock",
+        multiSpan: false,
+        mode: (kind === "spot" || kind === "stock") ? "underlying" : "contract",
         showPivots: true,
         loadingChart: true,
         candles: [],
         underlying: null,
         quote: null,
         fetchSeq: 0,
+        abortCtrl: null,
+        tfCache: {},
         posOpenState: !!(kind === "position" ? item.is_open : _tmiResolveCtx?.()?.pos?.is_open),
       };
       _tmiState.posOpenState = !!_tmiResolveCtx().pos?.is_open;
       $("tmiChartNote")?.classList.add("hidden");
+      if ($("tmiTvChart")) $("tmiTvChart").style.opacity = "1";
       modal.classList.remove("hidden");
       _tmiRenderDetails();
       _tmiRenderActions();
@@ -4315,7 +4713,33 @@
       _tmiRenderChart();
       _tmiFetchChart();
     }
+    window.openSpotChart = function (spotInfo) {
+      if (!spotInfo || !spotInfo.symbol) return;
+      openTmInspect({ kind: "spot", item: spotInfo });
+    };
+    window.openStockChart = function (stockInfo) {
+      if (!stockInfo || !stockInfo.symbol) return;
+      const disp = String(stockInfo.symbol).trim().toUpperCase();
+      const ex = String(stockInfo.exchange || "NSE").trim().toUpperCase();
+      const sym = stockInfo.reqSymbol
+        ? String(stockInfo.reqSymbol).trim()
+        : (ex === "BSE" && !disp.includes(":") ? `BSE:${disp}` : disp);
+      openTmInspect({
+        kind: "stock",
+        item: {
+          id: disp,
+          symbol: sym,
+          display_symbol: disp,
+          name: stockInfo.name || "",
+          exchange: ex,
+          price: stockInfo.price ?? null,
+          chg_pct: stockInfo.chg_pct ?? null,
+          signal: stockInfo.signal || "",
+        },
+      });
+    };
     function _closeTmInspect() {
+      if (_tmiState?.abortCtrl) { try { _tmiState.abortCtrl.abort(); } catch (e) { } }
       _clearTmiChart();
       _tmiState = null;
       if ($("tmInspectModal")) $("tmInspectModal").classList.add("hidden");
@@ -4327,7 +4751,11 @@
     document.addEventListener("keydown", (e) => {
       if (e.key === "Escape" && $("tmInspectModal") && !$("tmInspectModal").classList.contains("hidden")) _closeTmInspect();
     });
-    if ($("tmiRefreshBtn")) $("tmiRefreshBtn").addEventListener("click", () => { loadTradeMode({ silent: true }); _tmiFetchChart(); });
+    if ($("tmiRefreshBtn")) $("tmiRefreshBtn").addEventListener("click", () => {
+      if (_tmiState) _tmiState.tfCache = {};
+      loadTradeMode({ silent: true });
+      _tmiFetchChart(true);
+    });
     if ($("tmiPivotBtn")) $("tmiPivotBtn").addEventListener("click", () => {
       if (!_tmiState) return;
       _tmiState.showPivots = !_tmiState.showPivots;
@@ -4336,6 +4764,7 @@
     if ($("tmiTfSeg")) $("tmiTfSeg").addEventListener("click", (e) => {
       const b = e.target.closest("[data-tmi-tf]");
       if (!b || !_tmiState) return;
+      if (_tmiState.tf === b.dataset.tmiTf && _tmiState.tfCache?.[_tmiState.tf]) return;
       _tmiState.tf = b.dataset.tmiTf;
       _tmiFetchChart();
     });

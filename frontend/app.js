@@ -524,8 +524,8 @@ function render(d) {
   $("lastUpdated").textContent = "Updated " + (d.timestamp || new Date().toLocaleTimeString());
 }
 
-function tile(label, value, sub = "", cls = "neutral") {
-  return `<div class="tile ${cls}"><div class="label">${label}</div>` +
+function tile(label, value, sub = "", cls = "neutral", extra = "") {
+  return `<div class="tile ${cls}">${extra}<div class="label">${label}</div>` +
     `<div class="value">${value}</div>${sub ? `<div class="sub">${sub}</div>` : ""}</div>`;
 }
 
@@ -558,8 +558,10 @@ function renderTiles(d, s) {
   const totOi = (s.total_ce_oi + s.total_pe_oi) || 1;
   const callPct = Math.round((s.total_ce_oi / totOi) * 100);
   const putPct = 100 - callPct;
+  const chartIcon = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 3v18h18"/><path d="M7 15l4-4 4 3 5-6"/></svg>`;
+  const spotChartBtn = `<button type="button" id="spotChartBtn" class="tile-chart-btn" title="Open ${d.symbol} intraday Spot chart">${chartIcon}</button>`;
   $("tiles").innerHTML = [
-    tile("Spot", fmt(d.spot, 2), `ATM ${fmt(s.atm)}${spotChangeHtml(d)}`),
+    tile("Spot", fmt(d.spot, 2), `ATM ${fmt(s.atm)}${spotChangeHtml(d)}`, "neutral", spotChartBtn),
     tile("PCR", fmt(s.pcr, 2), biasPill, pcrCls),
     tile("Max Pain", fmt(s.max_pain), `vs spot ${fmtSigned(Math.round(d.spot - s.max_pain))}`),
     tile("Support (max Put OI)", fmt(s.support), "", "good"),
@@ -567,6 +569,17 @@ function renderTiles(d, s) {
     tileFill("Total Call OI", fmt(s.total_ce_oi), `Chg ${fmtSigned(s.total_ce_chg_oi)}`, callPct, "call"),
     tileFill("Total Put OI", fmt(s.total_pe_oi), `Chg ${fmtSigned(s.total_pe_chg_oi)}`, putPct, "put"),
   ].join("");
+  if ($("spotChartBtn")) $("spotChartBtn").addEventListener("click", (e) => {
+    e.stopPropagation();
+    if (typeof window.openSpotChart === "function") {
+      window.openSpotChart({
+        symbol: d.symbol, spot: d.spot, atm: s.atm, chg: d.spot_change,
+        chg_pct: d.spot_change_pct, pcr: s.pcr, bias: s.bias,
+        max_pain: s.max_pain, support: s.support, resistance: s.resistance,
+        expiry: d.expiry,
+      });
+    }
+  });
 }
 
 function renderChainTable(d, s) {
