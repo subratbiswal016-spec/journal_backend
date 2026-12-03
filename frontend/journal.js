@@ -79,6 +79,7 @@
     const isJ = view === "journal";
     if ($("viewHome")) $("viewHome").classList.toggle("hidden", view !== "home");
     $("viewOI").classList.toggle("hidden", view !== "oi");
+    if ($("viewHeatmap")) $("viewHeatmap").classList.toggle("hidden", view !== "heatmap");
     if ($("jSub")) $("jSub").classList.toggle("hidden", !isJ);
     $("viewJournal").classList.toggle("hidden", !(isJ && journalSub === "journal"));
     $("viewCapital").classList.toggle("hidden", !(isJ && journalSub === "capital"));
@@ -99,6 +100,7 @@
       } catch (e) { /* ignore */ }
     });
     if (isJ) { if (journalSub === "capital") loadCapital(); else loadJournal(); }
+    if (view === "heatmap") loadHeatmap();
     if (view === "screener") loadScreener();
     if (view === "ipo") loadIpos();
     if (view === "rules") loadRules();
@@ -427,7 +429,10 @@
     const r = homeRange(homePeriod);
     const q = (r.start || r.end) ? `?start=${r.start}&end=${r.end}` : "";
     try {
-      const d = await (await fetch("/api/journal/overview" + q)).json();
+      const res = await fetch("/api/journal/overview" + q);
+      if (res.status === 401) { window.showLogin?.("Token expired or not logged in — please reconnect."); return; }
+      const d = await res.json();
+      if (!res.ok) throw new Error(d.detail || "overview failed");
       if (seq !== homeLoadSeq) return;         // a newer filter was applied; drop this
       homeData = d;
       renderHome(homeData);
@@ -5054,6 +5059,296 @@
     if ($("tmFloatMin")) $("tmFloatMin").addEventListener("click", () => box.classList.toggle("minimized"));
     if ($("tmFloatSync")) $("tmFloatSync").addEventListener("click", () => loadTradeMode({ silent: true }));
   })();
+
+  // ---------------------------------------------------------- Market Heatmap
+  let hmBound = false;
+  let hmMode = "indices";      // "indices" | "stocks"
+  let hmCat = "broad";         // broad | sectoral | thematic | strategy
+  let hmStockIndex = "";       // e.g. "NIFTY 50" when viewing stocks
+  let hmLayout = "grid";       // "grid" | "bars"
+  let hmSort = "default";      // "default" | "gainers" | "losers" | "movers"
+  let hmBucket = null;         // "p5" | "p3" | "p1" | "z0" | "m1" | "m3" | "m5" | null
+  let hmData = null;           // cached /api/heatmap response
+  let hmStocksData = null;     // cached /api/heatmap/stocks response
+  let hmTimer = null;
+  let hmBusy = false;
+
+  const _HM_BUCKET_CLS = {
+    p5: "b5", p3: "b3", p1: "b1", z0: "b0", m1: "bm1", m3: "bm3", m5: "bm5",
+  };
+  function hmBucketOf(pct) {
+    const v = Number(pct) || 0;
+    if (v >= 5) return "p5";
+    if (v >= 3) return "p3";
+    if (v > 0.005) return "p1";
+    if (v >= -0.005) return "z0";
+    if (v > -3) return "m1";
+    if (v > -5) return "m3";
+    return "m5";
+  }
+  function hmStatus(msg, err) {
+    const el = $("hmStatus");
+    if (!el) return;
+    if (!msg) { el.classList.add("hidden"); return; }
+    el.className = "jnote" + (err ? " err" : "");
+    el.innerHTML = msg;
+    el.classList.remove("hidden");
+  }
+  function hmBindEvents() {
+    if (hmBound) return;
+    hmBound = true;
+    document.querySelectorAll("#hmViewSeg button[data-hmview]").forEach((b) =>
+      b.addEventListener("click", () => {
+        hmLayout = b.dataset.hmview || "grid";
+        document.querySelectorAll("#hmViewSeg button").forEach((x) =>
+          x.classList.toggle("active", x === b));
+        renderHeatmap();
+      }));
+    if ($("hmSort")) $("hmSort").addEventListener("change", (e) => {
+      hmSort = e.target.value || "default";
+      renderHeatmap();
+    });
+    document.querySelectorAll("#hmLegend .hm-leg[data-bucket]").forEach((b) =>
+      b.addEventListener("click", () => {
+        const bk = b.dataset.bucket;
+        hmBucket = (hmBucket === bk) ? null : bk;
+        document.querySelectorAll("#hmLegend .hm-leg").forEach((x) =>
+          x.classList.toggle("active", x.dataset.bucket === hmBucket));
+        $("hmLegend")?.classList.toggle("filtering", !!hmBucket);
+        renderHeatmap();
+      }));
+    if ($("hmRefresh")) $("hmRefresh").addEventListener("click", () => {
+      if (hmMode === "stocks") openHeatmapStocks(hmStockIndex, { force: true });
+      else loadHeatmap({ force: true });
+    });
+    if ($("hmBackBtn")) $("hmBackBtn").addEventListener("click", () => {
+      hmMode = "indices";
+      hmStockIndex = "";
+      renderHeatmap();
+      if (!hmData) loadHeatmap();
+    });
+    if ($("hmStream")) $("hmStream").addEventListener("change", () => {
+      hmSyncStreamUi();
+      hmSchedule();
+    });
+    document.querySelectorAll("#hmQuickStocks .hm-cat[data-stock-idx]").forEach((b) =>
+      b.addEventListener("click", () => openHeatmapStocks(b.dataset.stockIdx)));
+    document.addEventListener("visibilitychange", () => {
+      if (!document.hidden && $("viewHeatmap") && !$("viewHeatmap").classList.contains("hidden")) {
+        hmSchedule();
+      }
+    });
+    hmSyncStreamUi();
+  }
+  function hmSyncStreamUi() {
+    const on = !$("hmStream") || $("hmStream").checked;
+    if ($("hmStreamOn")) $("hmStreamOn").classList.toggle("on", on);
+    if ($("hmStreamOff")) $("hmStreamOff").classList.toggle("on", !on);
+  }
+  function hmSchedule() {
+    if (hmTimer) { clearTimeout(hmTimer); hmTimer = null; }
+    const visible = $("viewHeatmap") && !$("viewHeatmap").classList.contains("hidden");
+    const streamOn = !$("hmStream") || $("hmStream").checked;
+    const mktOpen = typeof marketStatus !== "function" || marketStatus().open;
+    if (visible && streamOn && mktOpen && !document.hidden) {
+      hmTimer = setTimeout(() => {
+        if (hmMode === "stocks") openHeatmapStocks(hmStockIndex, { auto: true });
+        else loadHeatmap({ auto: true });
+      }, 15000);
+    }
+  }
+  async function loadHeatmap(opts) {
+    hmBindEvents();
+    const silent = opts && opts.auto;
+    const force = opts && opts.force;
+    if (silent && hmBusy) return;
+    hmBusy = true;
+    if (!silent) showLoading(true);
+    const btn = $("hmRefresh"), oldTxt = btn ? btn.textContent : "";
+    if (!silent && btn) { btn.disabled = true; btn.textContent = "Loading…"; }
+    try {
+      const r = await fetch("/api/heatmap" + (force ? "?force=1" : ""));
+      const d = await r.json();
+      if (!r.ok) throw new Error(d.detail || "Heatmap load failed");
+      hmData = d;
+      if (hmMode === "indices") renderHeatmap();
+      hmSchedule();
+    } catch (e) {
+      if (!silent) hmStatus("Could not load heatmap: " + e.message, true);
+    } finally {
+      hmBusy = false;
+      if (!silent) showLoading(false);
+      if (!silent && btn) { btn.disabled = false; btn.textContent = oldTxt; }
+    }
+  }
+  async function openHeatmapStocks(indexName, opts) {
+    hmBindEvents();
+    const silent = opts && opts.auto;
+    const force = opts && opts.force;
+    if (!indexName) return;
+    hmMode = "stocks";
+    hmStockIndex = indexName;
+    if (silent && hmBusy) return;
+    hmBusy = true;
+    if (!silent) {
+      showLoading(true);
+      renderHeatmapShell();
+      if ($("hmBody")) $("hmBody").innerHTML = `<div class="hm-empty">Loading ${esc(indexName)} constituents…</div>`;
+    }
+    const btn = $("hmRefresh"), oldTxt = btn ? btn.textContent : "";
+    if (!silent && btn) { btn.disabled = true; btn.textContent = "Loading…"; }
+    try {
+      const qs = "?index=" + encodeURIComponent(indexName) + (force ? "&force=1" : "");
+      const r = await fetch("/api/heatmap/stocks" + qs);
+      const d = await r.json();
+      if (!r.ok) throw new Error(d.detail || "Stock heatmap failed");
+      hmStocksData = d;
+      renderHeatmap();
+      hmSchedule();
+    } catch (e) {
+      if (!silent) hmStatus("Could not load constituent stocks: " + e.message, true);
+    } finally {
+      hmBusy = false;
+      if (!silent) showLoading(false);
+      if (!silent && btn) { btn.disabled = false; btn.textContent = oldTxt; }
+    }
+  }
+  function renderHeatmapCats() {
+    const catsEl = $("hmCats");
+    const cats = (hmData && hmData.categories) || [
+      { id: "broad", label: "Broad Market Indices", items: [] },
+      { id: "sectoral", label: "Sectoral Indices", items: [] },
+      { id: "thematic", label: "Thematic Indices", items: [] },
+      { id: "strategy", label: "Strategy Indices", items: [] },
+    ];
+    if (catsEl) {
+      catsEl.innerHTML = cats.map((c) => {
+        const active = hmMode === "indices" && c.id === hmCat ? " active" : "";
+        const cnt = c.items && c.items.length ? `<span class="hm-cat-cnt">${c.items.length}</span>` : "";
+        return `<button type="button" class="hm-cat${active}" data-cat="${esc(c.id)}"><span>${esc(c.label)}</span>${cnt}</button>`;
+      }).join("");
+      catsEl.querySelectorAll(".hm-cat[data-cat]").forEach((b) =>
+        b.addEventListener("click", () => {
+          hmMode = "indices";
+          hmStockIndex = "";
+          hmCat = b.dataset.cat;
+          renderHeatmap();
+        }));
+    }
+    document.querySelectorAll("#hmQuickStocks .hm-cat[data-stock-idx]").forEach((b) =>
+      b.classList.toggle("active", hmMode === "stocks" && b.dataset.stockIdx === hmStockIndex));
+  }
+  function renderHeatmapShell() {
+    renderHeatmapCats();
+    if ($("hmBackBtn")) $("hmBackBtn").classList.toggle("hidden", hmMode !== "stocks");
+  }
+  function renderHeatmap() {
+    renderHeatmapShell();
+    const isStocks = hmMode === "stocks";
+    const src = isStocks ? hmStocksData : hmData;
+    const cats = (hmData && hmData.categories) || [];
+    const curCat = cats.find((c) => c.id === hmCat) || cats[0] || { label: "Broad Market Indices", items: [] };
+    let items = (isStocks ? (src && src.items) : curCat.items) || [];
+    const totalCount = items.length;
+
+    if (hmBucket) items = items.filter((it) => hmBucketOf(it.chg_pct) === hmBucket);
+    else items = items.slice();
+
+    if (hmSort === "gainers") items.sort((a, b) => (b.chg_pct || 0) - (a.chg_pct || 0));
+    else if (hmSort === "losers") items.sort((a, b) => (a.chg_pct || 0) - (b.chg_pct || 0));
+    else if (hmSort === "movers") items.sort((a, b) => Math.abs(b.chg_pct || 0) - Math.abs(a.chg_pct || 0));
+
+    const label = isStocks ? hmStockIndex : curCat.label;
+    if ($("hmTitle")) {
+      $("hmTitle").innerHTML = `🔥 ${esc(label)} <small id="hmCount">(${totalCount})</small>`;
+    }
+    if ($("hmStamp")) {
+      $("hmStamp").textContent = (src && src.timestamp) ? `As on ${src.timestamp}` : "—";
+    }
+    if ($("hmHint")) {
+      $("hmHint").textContent = isStocks
+        ? "💡 Click any stock tile to open its live chart, technicals & fundamentals."
+        : "💡 Click any index tile to drill into its constituent stocks heatmap.";
+    }
+
+    // Status line
+    if (src) {
+      const parts = [];
+      if (src.live === false) parts.push("⚠️ Demo data (synthetic)");
+      else if (src.feed === "nse") parts.push("Live · NSE Market Data");
+      else if (src.feed) parts.push(`Feed: ${String(src.feed).toUpperCase()}`);
+      if (src.market_open === false && src.live !== false) parts.push("⏸ market closed");
+      if (hmBucket) parts.push(`filtered: ${items.length}/${totalCount}`);
+      hmStatus(parts.join(" · "), false);
+    }
+
+    const body = $("hmBody");
+    if (!body) return;
+    body.className = hmLayout === "bars" ? "hm-bars" : "hm-grid";
+
+    if (!items.length) {
+      body.innerHTML = `<div class="hm-empty">${
+        hmBucket ? "No tiles match this % change bucket. Click the active legend pill to clear." :
+        "No heatmap quotes available right now. Try Refresh or switch category."
+      }</div>`;
+      return;
+    }
+
+    if (hmLayout === "bars") {
+      const maxAbs = Math.max(1, ...items.map((x) => Math.abs(Number(x.chg_pct) || 0)));
+      body.innerHTML = items.map((it) => {
+        const pct = Number(it.chg_pct) || 0;
+        const cls = _HM_BUCKET_CLS[hmBucketOf(pct)] || "b0";
+        const sign = pct > 0 ? "+" : "";
+        const w = Math.max(3, Math.round((Math.abs(pct) / maxAbs) * 100));
+        const key = isStocks ? it.symbol : it.name;
+        const tip = hmTooltip(it, isStocks);
+        return `<button type="button" class="hm-bar-row" data-hm-item="${esc(key)}" title="${esc(tip)}">
+          <span class="hm-bar-name">${esc(key)}</span>
+          <span class="hm-bar-track"><span class="hm-bar-fill ${cls}" style="width:${w}%"></span></span>
+          <span class="hm-bar-ltp">${fmt(it.ltp, 2)}</span>
+          <span class="hm-bar-pct ${pct >= 0 ? "pos" : "neg"}">${sign}${pct.toFixed(2)}%</span>
+        </button>`;
+      }).join("");
+    } else {
+      body.innerHTML = items.map((it) => {
+        const pct = Number(it.chg_pct) || 0;
+        const cls = _HM_BUCKET_CLS[hmBucketOf(pct)] || "b0";
+        const sign = pct > 0 ? "+" : "";
+        const key = isStocks ? it.symbol : it.name;
+        const tip = hmTooltip(it, isStocks);
+        return `<button type="button" class="hm-tile ${cls}" data-hm-item="${esc(key)}" title="${esc(tip)}">
+          <div class="hm-tile-name">${esc(key)}</div>
+          <div class="hm-tile-vals">
+            <span class="hm-tile-ltp">${fmt(it.ltp, 2)}</span>
+            <span class="hm-tile-pct">${sign}${pct.toFixed(2)}%</span>
+          </div>
+        </button>`;
+      }).join("");
+    }
+
+    body.querySelectorAll("[data-hm-item]").forEach((el) =>
+      el.addEventListener("click", () => {
+        const key = el.dataset.hmItem;
+        if (!key) return;
+        if (isStocks) {
+          const found = items.find((x) => x.symbol === key);
+          analyzeStock(key, { t: key, n: (found && found.name) || key, e: "NSE" });
+        } else {
+          openHeatmapStocks(key);
+        }
+      }));
+  }
+  function hmTooltip(it, isStocks) {
+    const label = isStocks ? `${it.symbol} (${it.name || it.symbol})` : it.name;
+    const pct = Number(it.chg_pct) || 0;
+    const parts = [`${label}`, `LTP: ${fmt(it.ltp, 2)} (${pct >= 0 ? "+" : ""}${pct.toFixed(2)}%)`];
+    if (it.open) parts.push(`O: ${fmt(it.open, 2)}  H: ${fmt(it.high, 2)}  L: ${fmt(it.low, 2)}`);
+    if (!isStocks && it.advances != null && it.declines != null) {
+      parts.push(`Adv: ${it.advances} / Dec: ${it.declines}`);
+    }
+    return parts.join(" · ");
+  }
 
   // Redraw dashboard charts when theme changes so grid/tick/series colors stay synced.
   window.addEventListener("oi-theme-change", () => {

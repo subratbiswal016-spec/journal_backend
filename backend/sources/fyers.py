@@ -317,13 +317,13 @@ class FyersDataSource(DataSource):
             is_async=False, log_path=str(_CACHE_DIR),
         )
 
-    @staticmethod
-    def _check(resp: dict) -> dict:
+    def _check(self, resp: dict) -> dict:
         if not isinstance(resp, dict):
             raise RuntimeError(f"Unexpected Fyers response: {resp!r}")
         if resp.get("s") == "error" or resp.get("code", 200) < 0:
             msg = str(resp.get("message", ""))
             if resp.get("code") in (-8, -15, -16, -17) or "token" in msg.lower():
+                self.logout()
                 raise AuthRequired(f"Fyers token rejected: {msg}")
             raise RuntimeError(f"Fyers error: {msg or resp}")
         return resp
@@ -391,6 +391,7 @@ class FyersDataSource(DataSource):
         if resp.get("s") == "error":
             msg = str(resp.get("message", ""))
             if resp.get("code") in (-8, -15, -16, -17) or "token" in msg.lower():
+                self.logout()
                 raise AuthRequired(f"Fyers token rejected: {msg}")
             return None
         d = (resp.get("d") or {}).get(full_symbol) or {}
@@ -434,6 +435,7 @@ class FyersDataSource(DataSource):
         if resp.get("s") == "error":
             msg = str(resp.get("message", ""))
             if resp.get("code") in (-8, -15, -16, -17) or "token" in msg.lower():
+                self.logout()
                 raise AuthRequired(f"Fyers token rejected: {msg}")
             from . import yahoo_feed as _yf
             return _yf.fetch_batch_quotes(tickers)

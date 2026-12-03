@@ -78,6 +78,8 @@ class DhanDataSource(DataSource):
         return {"opening": opening, "available": round(avail, 2), "total": total}
 
     def get_option_chain(self, symbol: str, expiry: Optional[str] = None) -> OptionChain:
+        if self.needs_login():
+            raise AuthRequired("Dhan token expired — please reconnect.")
         try:
             return self._nse.get_option_chain(symbol, expiry)
         except Exception:  # noqa: BLE001 - fallback if NSE blocks datacenter IP

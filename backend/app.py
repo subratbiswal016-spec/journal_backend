@@ -23,7 +23,7 @@ from fastapi.responses import (FileResponse, HTMLResponse, JSONResponse,
                                RedirectResponse, Response)
 from fastapi.staticfiles import StaticFiles
 
-from . import analytics, config, screener, fundamentals, ipo, symbols
+from . import analytics, config, screener, fundamentals, ipo, symbols, heatmap
 symbols.warm_async()
 from .sources import get_source
 from .sources.base import AuthRequired
@@ -71,17 +71,26 @@ def _auth_token() -> str:
 
 @app.middleware("http")
 async def _gate_and_cache(request: Request, call_next):
+    path = request.url.path
     # 1) password gate (only when enabled)
     if _APP_PASSWORD:
-        path = request.url.path
         allowed = path in ("/login", "/healthz", "/api/stock/fundamentals_diag", "/api/ipos_diag")
         if not allowed and request.cookies.get("jpass") != _auth_token():
             if path.startswith("/api/") or path.startswith("/auth/"):
                 return JSONResponse({"detail": "auth_required"}, status_code=401)
             return RedirectResponse("/login")
+    # 2) broker auth gate: when the active broker is not logged in or its token
+    # expired, block protected /api/* routes so no stale data leaks to the UI.
+    if path.startswith("/api/") and path not in (
+        "/api/config", "/api/auth/broker", "/api/auth/logout", "/api/profile",
+        "/api/journal/dhan/connect", "/api/journal/dhan/status",
+        "/api/stock/fundamentals_diag", "/api/ipos_diag",
+    ):
+        if _source.needs_login():
+            return JSONResponse({"detail": "login_required"}, status_code=401)
     resp = await call_next(request)
-    # 2) always-revalidate JS/CSS so edits reach the browser without ?v= bumps
-    if request.url.path.endswith((".js", ".css")):
+    # 3) always-revalidate JS/CSS so edits reach the browser without ?v= bumps
+    if path.endswith((".js", ".css")):
         resp.headers["Cache-Control"] = "no-cache, must-revalidate"
     return resp
 
@@ -260,32 +269,12 @@ def api_profile():
     cname = (custom.get("name") or "").strip()
     cavatar = (custom.get("avatar") or "").strip()
     if _source.needs_login():
-        return {"logged_in": False, "source": _source.name}
+        return {"logged_in": False, "token_expired": bool(jdhan.get_creds()[1]) if _source.name == "dhan" else False,
+                "source": _source.name}
     try:
         prof = dict(_source.get_profile() or {})
     except AuthRequired as e:
-        cid = jdhan.get_creds()[0] if _source.name == "dhan" else ""
-        if _source.name == "dhan" and not cid:
-            # decode client id claim from Dhan JWT payload if available
-            try:
-                import base64, json as _js
-                tok = jdhan.get_creds()[1]
-                part = tok.split(".")[1] + "=="
-                cid = str((_js.loads(base64.urlsafe_b64decode(part)) or {}).get("dhanClientId") or "")
-            except Exception:  # noqa: BLE001
-                cid = ""
-        return {
-            "logged_in": True,
-            "token_expired": True,
-            "source": _source.name,
-            "broker": _source.name.upper(),
-            "name": cname or (f"{_source.name.upper()} {cid}".strip() if cid else f"{_source.name.upper()} Account"),
-            "user_id": cid,
-            "email": "",
-            "avatar": cavatar,
-            "details": [x for x in ([["Client ID", cid]] if cid else [])] + [["Session", "Token expired — reconnect"]],
-            "error": str(e),
-        }
+        return {"logged_in": False, "token_expired": True, "source": _source.name, "error": str(e)}
     except Exception:  # noqa: BLE001 - best-effort profile metadata
         prof = {"name": _source.name.upper() + " Account", "user_id": "", "email": "", "avatar": "", "broker": _source.name.upper(), "details": []}
 
@@ -803,6 +792,22 @@ def api_ipo_detail(symbol: str = Query(""), name: str = Query("")):
 def api_ipos_diag():
     """Un-gated diagnostic: does NSE's IPO API answer from this host?"""
     return ipo.probe()
+
+
+@app.get("/api/heatmap")
+def api_heatmap(force: int = Query(0)):
+    """Market heatmap across NSE Broad, Sectoral, Thematic, and Strategy indices."""
+    res = heatmap.get_indices(_source.name, _market_open(), force=bool(force))
+    return {**res, "market_open": _market_open()}
+
+
+@app.get("/api/heatmap/stocks")
+def api_heatmap_stocks(index: str = Query("NIFTY 50"), force: int = Query(0)):
+    """Constituent stocks heatmap for an index (NSE API or fallback quote feed)."""
+    with _scanner.lock:
+        cached = dict(_scanner.quotes)
+    res = heatmap.get_stocks(index, _source, _market_open(), cached_quotes=cached, force=bool(force))
+    return {**res, "market_open": _market_open()}
 
 
 @app.get("/healthz")

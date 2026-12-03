@@ -140,7 +140,7 @@ async function init() {
   handleLoginRedirect();
 
   if (CFG.needs_login) {
-    showLogin();
+    showLogin("Session expired or not logged in — connect your broker to continue.");
     return; // wait for the user to log in before polling
   }
   loadProfile();
@@ -261,7 +261,13 @@ async function loadProfile() {
   if (!wrap) return;
   try {
     const d = await (await fetch("/api/profile")).json();
-    if (!d.logged_in) { wrap.classList.add("hidden"); return; }
+    if (!d.logged_in || d.token_expired) {
+      wrap.classList.add("hidden");
+      if (d.token_expired || (CFG.source && CFG.source !== "nse" && CFG.source !== "mock")) {
+        showLogin(d.token_expired ? "Token expired — please log in again." : "");
+      }
+      return;
+    }
     const name = d.name || (d.source ? d.source.toUpperCase() + " Account" : "Trader");
     if ($("profileName")) $("profileName").textContent = name;
     if ($("profileFullName")) $("profileFullName").textContent = name;
@@ -401,8 +407,11 @@ function applyTickerPaused() {
   if (btn) { btn.textContent = tickerPaused ? "▶" : "⏸"; btn.title = tickerPaused ? "Resume" : "Pause"; }
 }
 async function loadTicker() {
+  if (document.body.classList.contains("needs-login")) return;
   try {
-    const d = await (await fetch("/api/ticker")).json();
+    const res = await fetch("/api/ticker");
+    if (res.status === 401) { showLogin("Token expired — please log in again."); return; }
+    const d = await res.json();
     const items = [];
     (d.indices || []).forEach((i) => items.push({ key: "idx:" + i.name, label: i.name, ltp: i.ltp, chg: i.chg_pct, isIdx: true }));
     (d.stocks || []).forEach((s) => items.push({ key: "stk:" + s.symbol, label: s.symbol, ltp: s.ltp, chg: s.chg_pct }));
@@ -458,11 +467,38 @@ function handleLoginRedirect() {
   }
 }
 
-function showLogin() {
+function showLogin(msg = "") {
   document.body.classList.add("needs-login");
   $("loginBox").classList.remove("hidden");
+  if ($("profileWrap")) $("profileWrap").classList.add("hidden");
+  if ($("statusBar")) $("statusBar").classList.add("hidden");
   if (state.timer) { clearInterval(state.timer); state.timer = null; }
+  const cur = (CFG.source && CFG.source !== "nse" && CFG.source !== "mock") ? CFG.source : null;
+  if (cur) selectBrokerTab(cur);
+  if (msg && $("loginHint")) {
+    $("loginHint").className = "login-hint err";
+    $("loginHint").textContent = msg;
+  }
 }
+window.showLogin = showLogin;
+(function () {
+  const _origFetch = window.fetch.bind(window);
+  window.fetch = async function (input, init) {
+    const res = await _origFetch(input, init);
+    if (res.status === 401) {
+      const url = typeof input === "string" ? input : (input && input.url) || "";
+      if (
+        url.includes("/api/") &&
+        !url.includes("/api/journal/dhan/connect") &&
+        !url.includes("/api/auth/") &&
+        !url.includes("/api/profile")
+      ) {
+        showLogin("Token expired or not logged in — please reconnect.");
+      }
+    }
+    return res;
+  };
+})();
 function hideLogin() {
   document.body.classList.remove("needs-login");
   $("loginBox").classList.add("hidden");

@@ -6,12 +6,12 @@
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Option OI Dashboard</title>
   <script>try { var t = localStorage.getItem('oi-theme') || 'sand'; if (t === 'light' || t === 'emerald' || t === 'sand') document.documentElement.classList.add(t); } catch (e) { document.documentElement.classList.add('sand'); }</script>
-  <link rel="stylesheet" href="style.css?v=79" />
+  <link rel="stylesheet" href="style.css?v=81" />
   <script src="https://cdnjs.cloudflare.com/ajax/libs/Chart.js/4.4.1/chart.umd.min.js" defer></script>
   <script src="https://unpkg.com/lightweight-charts@4.2.1/dist/lightweight-charts.standalone.production.js"
     defer></script>
-  <script src="app.js?v=20" defer></script>
-  <script src="journal.js?v=91" defer></script>
+  <script src="app.js?v=21" defer></script>
+  <script src="journal.js?v=93" defer></script>
 </head>
 
 <body>
@@ -24,6 +24,7 @@
     <nav class="tabs" id="navMain">
       <button class="tab active" data-view="home">📊 Dashboard</button>
       <button class="tab" data-view="oi">📈 Market</button>
+      <button class="tab" data-view="heatmap">🔥 Heatmap</button>
       <button class="tab" data-view="journal">📓 Journal</button>
       <button class="tab" data-view="screener">🔎 Screener</button>
       <button class="tab" data-view="ipo">🆕 IPO<span id="ipoBadge" class="tab-badge hidden"></span></button>
@@ -352,6 +353,78 @@
             </thead>
             <tbody></tbody>
           </table>
+        </div>
+      </section>
+    </main>
+
+    <main id="viewHeatmap" class="hidden">
+      <section class="card hm-card">
+        <div class="hm-head">
+          <div class="hm-title-wrap">
+            <button id="hmBackBtn" class="jbtn sm hidden" type="button">← Back to Indices</button>
+            <h2 id="hmTitle" style="margin:0">🔥 Heatmap <small id="hmCount"></small></h2>
+          </div>
+          <div class="hm-legend" id="hmLegend" title="Click a bucket to filter tiles by % change">
+            <button type="button" class="hm-leg b5" data-bucket="p5" title="≥ +5%">5</button>
+            <button type="button" class="hm-leg b3" data-bucket="p3" title="+3% to +5%">3</button>
+            <button type="button" class="hm-leg b1" data-bucket="p1" title="0% to +3%">1</button>
+            <button type="button" class="hm-leg b0" data-bucket="z0" title="0%">0%</button>
+            <button type="button" class="hm-leg bm1" data-bucket="m1" title="0% to -3%">-1</button>
+            <button type="button" class="hm-leg bm3" data-bucket="m3" title="-3% to -5%">-3</button>
+            <button type="button" class="hm-leg bm5" data-bucket="m5" title="≤ -5%">-5</button>
+          </div>
+        </div>
+
+        <div class="hm-toolbar">
+          <div class="hm-tb-left">
+            <div class="seg" id="hmViewSeg" role="group" aria-label="Heatmap layout">
+              <button type="button" class="active" data-hmview="grid" title="Heatmap tiles">▦ Tiles</button>
+              <button type="button" data-hmview="bars" title="Ranked bar view">📊 Bars</button>
+            </div>
+            <select id="hmSort" class="scr-index" title="Sort order">
+              <option value="default">Default order</option>
+              <option value="gainers">Top gainers</option>
+              <option value="losers">Top losers</option>
+              <option value="movers">Biggest move</option>
+            </select>
+          </div>
+          <div class="hm-tb-right">
+            <label class="hm-stream" title="Auto-refresh every 15s during market hours">
+              <span>Streaming</span>
+              <span class="hm-stream-lbl" id="hmStreamOff">Off</span>
+              <input type="checkbox" id="hmStream" checked />
+              <span class="hm-switch" aria-hidden="true"></span>
+              <span class="hm-stream-lbl" id="hmStreamOn">On</span>
+            </label>
+            <span id="hmStamp" class="hm-stamp">—</span>
+            <button id="hmRefresh" class="jbtn primary sm" type="button" title="Refresh heatmap now">⟳ Refresh</button>
+          </div>
+        </div>
+
+        <div id="hmStatus" class="jnote hidden"></div>
+
+        <div class="hm-layout">
+          <aside class="hm-side" id="hmSide">
+            <div class="hm-side-group">
+              <div class="hm-side-hdr">NSE Indices</div>
+              <div id="hmCats" class="hm-cats"></div>
+            </div>
+            <div class="hm-side-group">
+              <div class="hm-side-hdr">Stock Heatmaps</div>
+              <div id="hmQuickStocks" class="hm-cats">
+                <button type="button" class="hm-cat" data-stock-idx="NIFTY 50">Nifty 50 Stocks</button>
+                <button type="button" class="hm-cat" data-stock-idx="NIFTY BANK">Bank Nifty Stocks</button>
+                <button type="button" class="hm-cat" data-stock-idx="SENSEX">Sensex Stocks</button>
+                <button type="button" class="hm-cat" data-stock-idx="F&O TOP 50">F&amp;O Top 50</button>
+              </div>
+            </div>
+          </aside>
+          <div class="hm-main">
+            <div id="hmBody" class="hm-grid"></div>
+            <p class="modal-sub" id="hmHint" style="margin-top:10px">
+              💡 Click any index tile to view its constituent stocks heatmap; click a stock tile for full chart &amp; analysis.
+            </p>
+          </div>
         </div>
       </section>
     </main>

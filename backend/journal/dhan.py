@@ -9,6 +9,11 @@ Trade history (dated):  GET /v2/trades/{from-date}/{to-date}/{page}
 """
 from __future__ import annotations
 
+import base64
+import json
+import threading
+import time
+
 import requests
 
 from .. import config
@@ -16,6 +21,32 @@ from ..sources.base import AuthRequired
 from . import store
 
 BASE = "https://api.dhan.co/v2"
+_TOK_LOCK = threading.Lock()
+_TOK_CACHE: dict = {"token": "", "ok": False, "ts": 0.0}
+_TOK_TTL = 60.0
+
+
+def _invalidate_tok_cache(tok: str = "", valid: bool = False) -> None:
+    with _TOK_LOCK:
+        _TOK_CACHE["token"] = tok
+        _TOK_CACHE["ok"] = valid
+        _TOK_CACHE["ts"] = time.time() if tok else 0.0
+
+
+def _jwt_expired(tok: str) -> bool:
+    """True when `tok` is a JWT whose `exp` claim is in the past."""
+    parts = (tok or "").split(".")
+    if len(parts) < 2:
+        return False
+    try:
+        pad = parts[1] + "=" * (-len(parts[1]) % 4)
+        claims = json.loads(base64.urlsafe_b64decode(pad))
+        exp = claims.get("exp")
+        if exp is not None and time.time() >= float(exp) - 30:
+            return True
+    except Exception:  # noqa: BLE001
+        return False
+    return False
 
 
 def get_creds() -> tuple[str, str]:
@@ -30,16 +61,32 @@ def set_creds(client_id: str, access_token: str) -> None:
         "client_id": (client_id or "").strip(),
         "access_token": (access_token or "").strip(),
     })
+    _invalidate_tok_cache()
 
 
 def clear_creds() -> None:
     store.set_setting("dhan_creds", {})
+    _invalidate_tok_cache()
 
 
 def is_connected() -> bool:
-    # Reading trades only needs the access token; client id is optional.
+    # Token must exist, not be JWT-expired, and pass Dhan profile check.
     _, tok = get_creds()
-    return bool(tok)
+    if not tok or _jwt_expired(tok):
+        return False
+    now = time.time()
+    with _TOK_LOCK:
+        if _TOK_CACHE["token"] == tok and (now - _TOK_CACHE["ts"]) < _TOK_TTL:
+            return bool(_TOK_CACHE["ok"])
+    try:
+        fetch_profile()
+        _invalidate_tok_cache(tok, True)
+        return True
+    except AuthRequired:
+        _invalidate_tok_cache(tok, False)
+        return False
+    except Exception:  # noqa: BLE001 - transient network hiccup; trust unexpired JWT
+        return True
 
 
 def _is_auth_err(status_code: int, text: str) -> bool:
@@ -52,17 +99,19 @@ def _is_auth_err(status_code: int, text: str) -> bool:
 def fetch_profile() -> dict:
     """Validate token and return Dhan user profile (dhanClientId, tokenValidity, etc.)."""
     _, tok = get_creds()
-    if not tok:
+    if not tok or _jwt_expired(tok):
         raise AuthRequired("Connect your Dhan account first (paste your access token).")
     try:
         r = requests.get(f"{BASE}/profile", headers=_headers(tok), timeout=20)
     except requests.RequestException as e:
         raise RuntimeError(f"Dhan profile request failed: {e}")
     if _is_auth_err(r.status_code, r.text):
+        _invalidate_tok_cache(tok, False)
         raise AuthRequired("Dhan token invalid or expired. Generate a fresh token at web.dhan.co.")
     if r.status_code != 200:
         raise RuntimeError(f"Dhan HTTP {r.status_code}: {r.text[:200]}")
     body = r.json()
+    _invalidate_tok_cache(tok, True)
     return body if isinstance(body, dict) else {}
 
 
@@ -118,6 +167,7 @@ def _dhan_req(method: str, path: str, **kwargs) -> dict | list:
     except requests.RequestException as e:
         raise RuntimeError(f"Dhan request failed: {e}")
     if _is_auth_err(r.status_code, r.text):
+        _invalidate_tok_cache(tok, False)
         raise AuthRequired("Dhan token invalid or expired. Generate a fresh token at web.dhan.co.")
     if r.status_code not in (200, 201, 202):
         raise RuntimeError(f"Dhan HTTP {r.status_code}: {_dhan_err_msg(r)}")
@@ -424,6 +474,7 @@ def fetch_trade_history(from_date: str, to_date: str) -> list[dict]:
         except requests.RequestException as e:
             raise RuntimeError(f"Dhan request failed: {e}")
         if _is_auth_err(r.status_code, r.text):
+            _invalidate_tok_cache(tok, False)
             raise AuthRequired("Dhan token invalid or expired (DH-901). "
                                "Generate a fresh token at web.dhan.co and reconnect.")
         if r.status_code != 200:
